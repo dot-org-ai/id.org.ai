@@ -15,7 +15,10 @@ import { SELF, fetchMock, env } from 'cloudflare:test'
 import type { Env } from '../worker/types'
 import { getStubForIdentity, getSigningKeyManager, resolveIdentityId } from '../worker/middleware/tenant'
 import { getRootDomain } from '../worker/utils/cookies'
-import { SESSION_AUDIENCE } from '../worker/utils/session'
+import { SESSION_AUDIENCE, mintSessionJwt } from '../worker/utils/session'
+import { Hono } from 'hono'
+import { workosRoutes } from '../worker/routes/workos'
+import type { Variables } from '../worker/types'
 import { authService } from './helpers/auth-service'
 
 const BASE = 'https://id.org.ai'
@@ -193,6 +196,84 @@ describe('freezing an identity revokes its sessions', () => {
       expect((await SELF.fetch(`${BASE}/api/session`, { headers: { cookie: `auth=${token}` } })).status).toBe(401)
     }
     expect(await resolveIdentityId(new Request(`${BASE}/x`, { headers: { cookie: `auth=${jwt}` } }), env as unknown as Env)).toBeNull()
+  })
+})
+
+/** POST the admin route as a WorkOS-validated platform key, a signed-in person, or nobody. */
+function revokeAllAs(who: { key: true } | { user: string } | null, userId: string): Promise<Response> {
+  const app = new Hono<{ Bindings: Env; Variables: Variables }>()
+  app.use('*', async (c, next) => {
+    if (who && 'key' in who) {
+      c.set('auth', { authenticated: true, identityId: 'apik_platform', level: 2, scopes: [], capabilities: [] } as never)
+      c.set('identity', { id: 'apik_platform', type: 'service', name: 'k', verified: true, level: 2, claimStatus: 'claimed', credential: 'workos-key' } as never)
+    } else if (who) {
+      c.set('auth', { authenticated: true, identityId: `human:${who.user}`, level: 2, scopes: [], capabilities: [] } as never)
+      c.set('identityStub', { oauthStorageOp: async () => ({ value: { workosUserId: who.user } }) } as never)
+    } else {
+      c.set('auth', { authenticated: false, level: 0, scopes: [], capabilities: [] } as never)
+    }
+    await next()
+  })
+  app.route('', workosRoutes)
+  return Promise.resolve(app.fetch(new Request(`${BASE}/api/users/${userId}/sessions/revoke`, { method: 'POST' }), { ...(env as unknown as Env), WORKOS_API_KEY: 'sk_test_platform' }))
+}
+
+async function sessionStatus(jwt: string): Promise<number> {
+  return (await SELF.fetch(`${BASE}/api/session`, { headers: { cookie: `auth=${jwt}` } })).status
+}
+
+describe('an admin can end every session of one person (GHSA-f9gp-qjm8-vj82)', () => {
+  it('a platform caller revokes them all, with or without a sid; the person can sign in again', async () => {
+    const { userId, jwt } = await signIn()
+    const legacy = await legacySession({ sub: userId })
+    const bystander = await signIn()
+    for (const token of [jwt, legacy]) expect(await sessionStatus(token)).toBe(200)
+
+    const res = await revokeAllAs({ key: true }, userId)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({ ok: true, userId, revoked: 1 })
+
+    for (const token of [jwt, legacy]) {
+      expect(await sessionStatus(token)).toBe(401)
+      expect(await verify(token)).toBe(false)
+    }
+    // Nobody else is signed out, and the account is not frozen.
+    expect(await verify(bystander.jwt)).toBe(true)
+    const again = await mintSessionJwt(env as unknown as Env, { sub: userId } as never)
+    expect(await verify(again)).toBe(true)
+  })
+
+  it('a revoked session cannot renew itself through the org switch', async () => {
+    const { userId, jwt } = await signIn()
+    expect((await revokeAllAs({ key: true }, userId)).status).toBe(200)
+    const renew = await SELF.fetch(`${BASE}/api/session/organization`, {
+      method: 'POST',
+      headers: { cookie: `auth=${jwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ organizationId: 'org_01H4TENANT' }),
+    })
+    expect(renew.status).toBe(401)
+    expect(renew.headers.getSetCookie().some((l) => l.startsWith('auth=') && l.length > 'auth=;'.length && !/Max-Age=0/i.test(l))).toBe(false)
+  })
+
+  it('a person may end their own sessions; another person may not; anonymous is 401', async () => {
+    const { userId, jwt } = await signIn()
+
+    expect((await revokeAllAs(null, userId)).status).toBe(401)
+    mockMemberships('user_01H4SOMEONEELSE', [{ org: 'org_01H4TENANT', role: 'admin' }])
+    expect((await revokeAllAs({ user: 'user_01H4SOMEONEELSE' }, userId)).status).toBe(403)
+    expect(await sessionStatus(jwt)).toBe(200)
+
+    mockMemberships(userId, [{ org: 'org_01H4TENANT', role: 'member' }])
+    expect((await revokeAllAs({ user: userId }, userId)).status).toBe(200)
+    expect(await sessionStatus(jwt)).toBe(401)
+  })
+
+  it('a platform-org admin is a platform caller; a malformed user id is refused', async () => {
+    const { userId, jwt } = await signIn()
+    mockMemberships('user_01H4PLATFORMADMIN', [{ org: PLATFORM_ORG, role: 'admin' }])
+    expect((await revokeAllAs({ user: 'user_01H4PLATFORMADMIN' }, userId)).status).toBe(200)
+    expect(await sessionStatus(jwt)).toBe(401)
+    expect((await revokeAllAs({ key: true }, 'human:x')).status).toBe(400)
   })
 })
 
