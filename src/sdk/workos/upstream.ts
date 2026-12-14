@@ -584,7 +584,7 @@ export async function listUserOrgMemberships(
   apiKey: string,
   userId: string,
 ): Promise<WorkOSOrganizationMembership[]> {
-  return (await fetchUserOrgMemberships(apiKey, userId)) ?? []
+  return (await tryListUserOrgMemberships(apiKey, userId)) ?? []
 }
 
 /**
@@ -596,7 +596,7 @@ export async function listUserOrgMemberships(
  * @param apiKey - WorkOS API key
  * @param userId - WorkOS user ID
  */
-export async function fetchUserOrgMemberships(
+export async function tryListUserOrgMemberships(
   apiKey: string,
   userId: string,
 ): Promise<WorkOSOrganizationMembership[] | null> {

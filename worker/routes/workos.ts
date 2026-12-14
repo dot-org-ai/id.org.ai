@@ -612,9 +612,13 @@ app.post('/api/users/:userId/sessions/revoke', async (c) => {
   const denied = await requireSelfOrPlatform(c, userId)
   if (denied) return denied
   const identityId = sessionIdentityId(userId)
-  const { revoked } = await getStubForIdentity(c.env, identityId).revokeAllBrowserSessions(identityId)
-  console.log(JSON.stringify({ event: 'sessions.revoked_all', userId, revoked, by: c.get('auth')?.identityId ?? null }))
-  return c.json({ ok: true, userId, revoked })
+  try {
+    const { revoked } = await getStubForIdentity(c.env, identityId).revokeAllBrowserSessions(identityId)
+    console.log(JSON.stringify({ event: 'sessions.revoked_all', userId, revoked, by: c.get('auth')?.identityId ?? null }))
+    return c.json({ ok: true, userId, revoked })
+  } catch (err) {
+    return errorResponse(c, 500, ErrorCode.ServerError, errorMessage(err))
+  }
 })
 
 // ── FGA (Fine-Grained Authorization) Endpoints ──────────────────────────────

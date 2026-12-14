@@ -8,7 +8,7 @@ import { Hono } from 'hono'
 import type { Env, Variables } from '../types'
 import { errorResponse, ErrorCode, errorMessage } from '../../src/sdk/errors'
 import { parseCookieValue, sessionCookieHeaders, clearSessionCookieHeaders } from '../utils/cookies'
-import { mintSessionJwt, verifySessionCookie, revokeSessionCookie, revokeSessionJwt, SESSION_TTL_SECONDS } from '../utils/session'
+import { mintSessionJwt, verifySessionCookie, revokeSessionCookie, settleOrgSwitch, SESSION_TTL_SECONDS } from '../utils/session'
 import { getStubForIdentity, resolveIdentityId } from '../middleware/tenant'
 import { renderPage } from '../ui/render'
 import { SignIn } from '../ui/screens/SignIn'
@@ -830,9 +830,9 @@ app.post('/api/session/organization', async (c) => {
       },
       { sid },
     )
-    // The pre-sid JWT is not that session: left alone it would outlive a later
-    // logout, which revokes only the new sid. It ends here.
-    if (!sid) await revokeSessionJwt(c.env, jwt)
+    // A logout or revoke-all may have landed since the check above, and a
+    // pre-sid JWT must not outlive the session that replaces it.
+    if (!(await settleOrgSwitch(c.env, jwt, newJwt, { hadSid: !!sid }))) throw new Error('no live session')
 
     // Set updated cookie
     const cookieHeaders = sessionCookieHeaders(c.req.url, newJwt, { maxAge: SESSION_TTL_SECONDS, sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })

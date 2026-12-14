@@ -15,7 +15,8 @@ import { SELF, fetchMock, env } from 'cloudflare:test'
 import type { Env } from '../worker/types'
 import { getStubForIdentity, getSigningKeyManager, resolveIdentityId } from '../worker/middleware/tenant'
 import { getRootDomain } from '../worker/utils/cookies'
-import { SESSION_AUDIENCE, mintSessionJwt, forgetMemberships } from '../worker/utils/session'
+import { SESSION_AUDIENCE, mintSessionJwt, settleOrgSwitch } from '../worker/utils/session'
+import { clearLastKnownMemberships } from '../worker/utils/workos-memberships'
 import authWorker from '../workers/auth/index'
 import { Hono } from 'hono'
 import { workosRoutes } from '../worker/routes/workos'
@@ -243,6 +244,33 @@ describe('an org switch on a session from before sids', () => {
     expect(await sessionStatus(legacy)).toBe(401)
   })
 
+  it('a revoke-all that lands mid-switch ends the session the switch minted for a pre-sid JWT', async () => {
+    const E = env as unknown as Env
+    const userId = 'user_01H4RACELEGACY'
+    const identityId = `human:${userId}`
+    const legacy = await legacySession({ sub: userId })
+    expect(await sessionStatus(legacy)).toBe(200)
+
+    // The route has checked `legacy` and is asking WorkOS; revoke-all runs; then the mint.
+    await getStubForIdentity(E, identityId).revokeAllBrowserSessions(identityId)
+    const minted = await mintSessionJwt(E, { sub: userId } as never)
+    expect(await sessionStatus(minted)).toBe(200)
+
+    expect(await settleOrgSwitch(E, legacy, minted, { hadSid: false })).toBe(false)
+    expect(await sessionStatus(minted)).toBe(401)
+    expect(await sessionStatus(legacy)).toBe(401)
+  })
+
+  it('a logout that lands mid-switch leaves a sid session no live JWT', async () => {
+    const E = env as unknown as Env
+    const { userId, jwt } = await signIn()
+    await SELF.fetch(`${BASE}/logout`, { method: 'POST', headers: { cookie: `auth=${jwt}` } })
+    // Re-signed on the same, now revoked, record.
+    const resigned = await mintSessionJwt(E, { sub: userId } as never, { sid: decodeJwt(jwt).sid })
+    expect(await settleOrgSwitch(E, jwt, resigned, { hadSid: true })).toBe(false)
+    expect(await sessionStatus(resigned)).toBe(401)
+  })
+
   it('a session that has a sid keeps it across the switch', async () => {
     const { userId, jwt } = await signIn()
     mockMemberships(userId, [{ org: 'org_01H4OTHER', role: 'member' }])
@@ -439,7 +467,7 @@ describe('privileged roles are re-read, not trusted from the token', () => {
     // A remembered answer that is forgotten (or too old) no longer stands in.
     mockMemberships(userId, [{ org: PLATFORM_ORG, role: 'admin' }])
     expect(await authService().isPlatformAdmin(jwt)).toBe(true)
-    forgetMemberships()
+    clearLastKnownMemberships()
     mockMembershipsFailure(userId, 500)
     expect(await authService().isPlatformAdmin(jwt)).toBe(false)
   })
