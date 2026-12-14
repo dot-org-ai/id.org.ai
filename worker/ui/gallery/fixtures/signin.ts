@@ -6,6 +6,8 @@ import { LinkAccount, type LinkAccountProps } from '../../screens/LinkAccount'
 import { ProviderFallback, type ProviderFallbackProps } from '../../screens/ProviderFallback'
 import { SignIn, type SignInProps } from '../../screens/SignIn'
 import { Sso, type SsoProps } from '../../screens/Sso'
+import { resourceBrand } from '../../../utils/resource-brands'
+import { signInPageProps, signInTitle } from '../../signin-props'
 import { defineFixture, type FixtureGroup } from '../types'
 
 const headlessly: { name: string; tile: TileContent } = { name: 'headless.ly', tile: { kind: 'monogram', text: 'h' } }
@@ -26,8 +28,10 @@ const signIn: SignInProps = {
   passkey: { href: '/login?provider=authkit' },
 }
 
+const PITCH_ICON =
+  'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2232%22%20height%3D%2232%22%20viewBox%3D%220%200%2032%2032%22%3E%20%3Ccircle%20cx%3D%2216%22%20cy%3D%2216%22%20r%3D%2216%22%20fill%3D%22%230A0A0A%22%3E%3C%2Fcircle%3E%20%3Crect%20x%3D%2210%22%20y%3D%2210%22%20width%3D%2212%22%20height%3D%2212%22%20fill%3D%22%2379EE67%22%3E%3C%2Frect%3E%20%3C%2Fsvg%3E%20'
+
 const emailCode: EmailCodeProps = {
-  app: headlessly,
   email: 'bryant@driv.ly',
   expiresInMinutes: 10,
   action: '/login/code/flw_gallery',
@@ -81,7 +85,15 @@ const fallback: ProviderFallbackProps = {
   retryHref: '/login?provider=MicrosoftOAuth',
 }
 
-const signInTitle = (p: SignInProps) => (p.brand && p.app ? `Sign in to ${p.app.name} · id.org.ai` : 'Sign in · id.org.ai')
+/**
+ * GET /login as it renders today (worker/ui/signin-props.ts): email is a link
+ * to hosted AuthKit, no passkey button, no "Last used" pill. No mock: these
+ * are derived states, outside the visual diff.
+ */
+const AUTO_DEV_AUTHORIZE =
+  'https://id.org.ai/oauth/authorize?response_type=code&client_id=https%3A%2F%2Fclaude.ai%2Foauth%2Fclient.json&resource=https%3A%2F%2Fmcp.auto.dev%2Fmcp'
+const liveSignIn: SignInProps = signInPageProps({ continueUrl: '/dash/profile' })
+const autoDevSignIn: SignInProps = signInPageProps({ continueUrl: AUTO_DEV_AUTHORIZE, brand: resourceBrand('https://mcp.auto.dev/mcp') })
 
 export const signinFixtures: FixtureGroup = {
   '1a-sign-in': defineFixture({
@@ -92,6 +104,8 @@ export const signinFixtures: FixtureGroup = {
     derived: {
       'email-error': { ...signIn, email: 'bryant@driv', emailError: 'Enter a full email address, like you@company.com.' },
       'no-app': { ...signIn, app: undefined, continueUrl: undefined },
+      // What /login serves today, without and with a listed resource's brand.
+      live: liveSignIn,
     },
   }),
   '1b-email-code': defineFixture({
@@ -103,6 +117,9 @@ export const signinFixtures: FixtureGroup = {
       'wrong-code': { ...emailCode, error: 'wrong-code', focusIndex: 0 },
       'too-many-tries': { ...emailCode, error: 'too-many-tries', focusIndex: undefined },
       'resend-ready': { ...emailCode, resendIn: 0 },
+      // From pitch.startups.studio's own page: the connector ends at the app that sent them, by the icon its site
+      // declares (app-icon.ts). This is pitch's as its home page declares it (the green square, since 2026-10-29).
+      'from-app': { ...emailCode, app: { name: 'pitch.startups.studio', tile: { kind: 'logo', src: PITCH_ICON, monogram: 'p' } } },
     },
   }),
   '1c-sso': defineFixture({
@@ -161,7 +178,10 @@ export const signinFixtures: FixtureGroup = {
   '1g-branded-sign-in': defineFixture({
     screen: SignIn,
     title: signInTitle,
-    scripts: ['submit.js'],
+    // logo.js: a brand mark that fails to load falls back to the monogram (the auto-dev state has one).
+    scripts: ['submit.js', 'logo.js'],
     default: { ...signIn, brand: { name: 'headless.ly', monogram: 'h' } },
+    // Signing in on the way to mcp.auto.dev (Claude's Auto.dev connector): the resource's brand, links only.
+    derived: { 'auto-dev': autoDevSignIn },
   }),
 }

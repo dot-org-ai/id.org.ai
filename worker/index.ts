@@ -54,6 +54,7 @@ import { checkSessionState, claimsPrivilege, rereadPrivilege, verifySessionCooki
 import { auditRoutes } from './routes/audit'
 import { authRoutes } from './routes/auth'
 import { magicLinkRoutes, startMagicLink, type MagicLinkResult } from './routes/magic-link'
+import { loginEmailRoutes } from './routes/login-email'
 import { apiKeyRoutes } from './routes/api-keys'
 import { mcpRoutes } from './routes/mcp'
 import { workosRoutes } from './routes/workos'
@@ -603,6 +604,9 @@ app.get('/auth-config.json', (c) => {
     apiHostname: 'https://id.org.ai',
     redirectUri: 'https://id.org.ai/dash/profile',
     basePath: '/dash',
+    // id.org.ai's own look for the dashboard (Geist, the auth UI's tokens, dark only). Remove this
+    // line to go back to the package's default look; nothing else changes.
+    theme: 'id',
     appName: c.env.APP_NAME || 'id.org.ai',
     tagline: c.env.APP_TAGLINE || 'Humans. Agents. Identity.',
     onUnauthenticated: 'redirect',
@@ -915,6 +919,7 @@ app.route('', authRoutes)
 // Mounted before the /api/* authenticateRequest middleware: the caller
 // authenticates as an OAuth client (client_secret) or a service binding.
 app.route('', magicLinkRoutes)
+app.route('', loginEmailRoutes)
 app.route('', oauthRoutes)
 app.route('', claimRoutes)
 
