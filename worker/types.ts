@@ -61,6 +61,14 @@ export interface Env {
    */
   SESSION_COOKIE_SHARED_ZONES?: string
   /**
+   * `off` signs the session JWT without `aud: urn:id.org.ai:session` (it keeps
+   * its `sid`). Unset in production. A break-glass for a verifier that still
+   * reads any `aud` as an id_token (an edge snippet or a service on an SDK
+   * from before H4) and so refuses every new sign-in; every id.org.ai check
+   * accepts both forms.
+   */
+  SESSION_JWT_AUDIENCE?: string
+  /**
    * `true` serves the DLVP handshake (/dlvp/*, worker/routes/dlvp.ts).
    * Unset in production: nothing in DLVP can complete there yet (empty issuer
    * trust map, no-op settlement), so its anonymous surface stays off.

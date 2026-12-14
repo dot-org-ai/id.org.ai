@@ -330,11 +330,18 @@ describe('H2: the auth worker pins the issuer and refuses id_tokens', () => {
     fetchMock.get(WORKOS).intercept({ path: '/sso/jwks/client_h2m1' }).reply(200, JSON.stringify({ keys: [] }), { headers: { 'content-type': 'application/json' } }).persist()
   })
 
-  it('a sign-in session verifies', async () => {
+  it('a sign-in session verifies, through id.org.ai (the OAUTH binding), which holds its record', async () => {
     const cookies = await signIn()
-    const r = await verify(cookies.auth!)
+    const bound = { ...AUTH_ENV, OAUTH: authService() }
+    const res = await authWorker.request('/verify', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: cookies.auth! }) }, bound)
+    const r = (await res.json()) as { valid: boolean; user?: { id: string } }
     expect(r.valid).toBe(true)
     expect(r.user?.id).toBe(claimsOf(cookies.auth!).sub)
+  })
+
+  it('without the OAUTH binding a sign-in session is refused: its record cannot be asked', async () => {
+    const cookies = await signIn()
+    expect((await verify(cookies.auth!)).valid).toBe(false)
   })
 
   it('a third-party id_token is refused', async () => {

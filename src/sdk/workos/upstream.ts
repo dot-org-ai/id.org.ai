@@ -584,15 +584,31 @@ export async function listUserOrgMemberships(
   apiKey: string,
   userId: string,
 ): Promise<WorkOSOrganizationMembership[]> {
+  return (await fetchUserOrgMemberships(apiKey, userId)) ?? []
+}
+
+/**
+ * A user's organization memberships, or `null` when WorkOS could not be asked
+ * (a network error, or any non-2xx such as 429 or 5xx). Unlike
+ * `listUserOrgMemberships`, the caller can tell "no memberships" from "no
+ * answer".
+ *
+ * @param apiKey - WorkOS API key
+ * @param userId - WorkOS user ID
+ */
+export async function fetchUserOrgMemberships(
+  apiKey: string,
+  userId: string,
+): Promise<WorkOSOrganizationMembership[] | null> {
   try {
     const response = await fetch(workosUrl(`/user_management/organization_memberships?user_id=${userId}&limit=100`), {
       headers: { Authorization: `Bearer ${apiKey}` },
     })
-    if (!response.ok) return []
+    if (!response.ok) return null
     const data = (await response.json()) as { data: WorkOSOrganizationMembership[] }
-    return data.data
+    return Array.isArray(data?.data) ? data.data : null
   } catch {
-    return []
+    return null
   }
 }
 

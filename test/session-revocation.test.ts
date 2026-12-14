@@ -15,7 +15,8 @@ import { SELF, fetchMock, env } from 'cloudflare:test'
 import type { Env } from '../worker/types'
 import { getStubForIdentity, getSigningKeyManager, resolveIdentityId } from '../worker/middleware/tenant'
 import { getRootDomain } from '../worker/utils/cookies'
-import { SESSION_AUDIENCE, mintSessionJwt } from '../worker/utils/session'
+import { SESSION_AUDIENCE, mintSessionJwt, forgetMemberships } from '../worker/utils/session'
+import authWorker from '../workers/auth/index'
 import { Hono } from 'hono'
 import { workosRoutes } from '../worker/routes/workos'
 import type { Variables } from '../worker/types'
@@ -177,6 +178,96 @@ describe('logout revokes the session, not just the cookie', () => {
   })
 })
 
+describe('logout reaches the bearer and auth-worker paths too', () => {
+  const AUTH_ENV = { WORKOS_CLIENT_ID: 'client_h4' }
+  const authWorkerVerify = async (token: string, bindings: Record<string, unknown>) =>
+    (await (await authWorker.request('/verify', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token }) }, bindings)).json()) as { valid: boolean }
+
+  beforeAll(async () => {
+    // The auth worker reads id.org.ai's published JWKS (served at auth.headless.ly) and WorkOS's.
+    const published = await (await SELF.fetch(`${BASE}/.well-known/jwks.json`)).text()
+    fetchMock.get('https://auth.headless.ly').intercept({ path: '/.well-known/jwks.json' }).reply(200, published, { headers: { 'content-type': 'application/json' } }).persist()
+    fetchMock.get(WORKOS).intercept({ path: '/sso/jwks/client_h4' }).reply(200, JSON.stringify({ keys: [] }), { headers: { 'content-type': 'application/json' } }).persist()
+  })
+
+  it('GET /me with the JWT as a bearer: 200 before logout, 401 after', async () => {
+    const { jwt } = await signIn()
+    const me = () => SELF.fetch(`${BASE}/me`, { headers: { authorization: `Bearer ${jwt}` } })
+    expect((await me()).status).toBe(200)
+    await SELF.fetch(`${BASE}/logout`, { method: 'POST', headers: { cookie: `auth=${jwt}` } })
+    expect((await me()).status).toBe(401)
+  })
+
+  it('the auth worker asks id.org.ai every time: valid before logout, refused after', async () => {
+    const { jwt } = await signIn()
+    const bound = { ...AUTH_ENV, OAUTH: authService() }
+    expect((await authWorkerVerify(jwt, bound)).valid).toBe(true)
+    await SELF.fetch(`${BASE}/logout`, { method: 'POST', headers: { cookie: `auth=${jwt}` } })
+    expect((await authWorkerVerify(jwt, bound)).valid).toBe(false)
+  })
+
+  it('the auth worker without the OAUTH binding refuses a session, live or not, with or without a sid', async () => {
+    const { userId, jwt } = await signIn()
+    const legacy = await legacySession({ sub: userId, roles: ['member'], permissions: ['org:admin'] })
+    for (const token of [jwt, legacy]) expect((await authWorkerVerify(token, AUTH_ENV)).valid).toBe(false)
+  })
+})
+
+describe('an org switch on a session from before sids', () => {
+  const switchOrg = (jwt: string, organizationId: string) =>
+    SELF.fetch(`${BASE}/api/session/organization`, {
+      method: 'POST',
+      headers: { cookie: `auth=${jwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ organizationId }),
+    })
+
+  it('starts a session with a sid and ends the old JWT, so a later logout leaves nothing behind', async () => {
+    const userId = 'user_01H4LEGACYSWITCH'
+    const legacy = await legacySession({ sub: userId, email: 'switch@example.com', org: { id: 'org_01H4TENANT' } })
+    expect(await sessionStatus(legacy)).toBe(200)
+
+    mockMemberships(userId, [{ org: 'org_01H4OTHER', role: 'member' }])
+    const res = await switchOrg(legacy, 'org_01H4OTHER')
+    expect(res.status).toBe(200)
+    const renewed = authCookie(res)
+    expect(decodeJwt(renewed).sid).toMatch(/^bs_/)
+    expect(decodeJwt(renewed).org.id).toBe('org_01H4OTHER')
+
+    // The old JWT is dead at once, everywhere; the new session is live.
+    expect(await sessionStatus(legacy)).toBe(401)
+    expect(await verify(legacy)).toBe(false)
+    expect(await sessionStatus(renewed)).toBe(200)
+
+    await SELF.fetch(`${BASE}/logout`, { method: 'POST', headers: { cookie: `auth=${renewed}` } })
+    expect(await sessionStatus(renewed)).toBe(401)
+    expect(await sessionStatus(legacy)).toBe(401)
+  })
+
+  it('a session that has a sid keeps it across the switch', async () => {
+    const { userId, jwt } = await signIn()
+    mockMemberships(userId, [{ org: 'org_01H4OTHER', role: 'member' }])
+    const res = await switchOrg(jwt, 'org_01H4OTHER')
+    expect(res.status).toBe(200)
+    expect(decodeJwt(authCookie(res)).sid).toBe(decodeJwt(jwt).sid)
+    expect(await sessionStatus(jwt)).toBe(200)
+  })
+})
+
+describe('SESSION_JWT_AUDIENCE=off signs the session without aud', () => {
+  it('the JWT has a sid and no aud, verifies, and is still revocable', async () => {
+    const off = { ...(env as unknown as Env), SESSION_JWT_AUDIENCE: 'off' }
+    const jwt = await mintSessionJwt(off, { sub: 'user_01H4NOAUD' } as never)
+    const claims = decodeJwt(jwt)
+    expect(claims.sid).toMatch(/^bs_/)
+    expect('aud' in claims).toBe(false)
+    expect(await sessionStatus(jwt)).toBe(200)
+
+    await SELF.fetch(`${BASE}/logout`, { method: 'POST', headers: { cookie: `auth=${jwt}` } })
+    expect(await sessionStatus(jwt)).toBe(401)
+    expect(await verify(jwt)).toBe(false)
+  })
+})
+
 describe('freezing an identity revokes its sessions', () => {
   it('every session of a frozen identity is refused, with or without a sid', async () => {
     const { userId, jwt } = await signIn()
@@ -298,6 +389,58 @@ describe('privileged roles are re-read, not trusted from the token', () => {
   it('a pre-sid session claiming superadmin is re-read the same way', async () => {
     const jwt = await legacySession({ sub: 'user_01H4LEGACYADMIN', org: { id: PLATFORM_ORG }, platformRole: 'superadmin' })
     mockMemberships('user_01H4LEGACYADMIN', [])
+    expect(await authService().isPlatformAdmin(jwt)).toBe(false)
+  })
+
+  function mockMembershipsFailure(userId: string, status: number) {
+    fetchMock
+      .get(WORKOS)
+      .intercept({ method: 'GET', path: '/user_management/organization_memberships', query: { user_id: userId, limit: '100' } })
+      .reply(status, '')
+  }
+
+  it('a WorkOS error does not strip a superadmin whose membership was just read', async () => {
+    const { userId, jwt } = await signIn(PLATFORM_ORG)
+    mockMemberships(userId, [{ org: PLATFORM_ORG, role: 'admin' }])
+    expect(await authService().isPlatformAdmin(jwt)).toBe(true)
+
+    for (const status of [429, 500]) {
+      mockMembershipsFailure(userId, status)
+      expect(await authService().isPlatformAdmin(jwt)).toBe(true)
+    }
+
+    // WorkOS answers again: its answer wins over the remembered one.
+    mockMemberships(userId, [{ org: 'org_01H4ELSEWHERE', role: 'member' }])
+    expect(await authService().isPlatformAdmin(jwt)).toBe(false)
+    mockMembershipsFailure(userId, 500)
+    expect(await authService().isPlatformAdmin(jwt)).toBe(false)
+  })
+
+  it('a WorkOS error keeps a tenant admin their role and permissions for the same window', async () => {
+    const userId = 'user_01H4STALEADMIN'
+    const jwt = await legacySession({ sub: userId, org: { id: 'org_01H4TENANTADMIN' }, roles: ['admin'], permissions: ['org:admin'] })
+    mockMemberships(userId, [{ org: 'org_01H4TENANTADMIN', role: 'admin' }])
+    expect((await authService().verifyToken(jwt)).valid).toBe(true)
+
+    mockMembershipsFailure(userId, 429)
+    const result = await authService().verifyToken(jwt)
+    expect(result.valid).toBe(true)
+    if (result.valid) {
+      expect(result.user.roles).toEqual(['admin'])
+      expect(result.user.permissions).toEqual(['org:admin'])
+    }
+  })
+
+  it('with no recent answer a WorkOS error drops the privilege (fails closed)', async () => {
+    const { userId, jwt } = await signIn(PLATFORM_ORG)
+    mockMembershipsFailure(userId, 500)
+    expect(await authService().isPlatformAdmin(jwt)).toBe(false)
+
+    // A remembered answer that is forgotten (or too old) no longer stands in.
+    mockMemberships(userId, [{ org: PLATFORM_ORG, role: 'admin' }])
+    expect(await authService().isPlatformAdmin(jwt)).toBe(true)
+    forgetMemberships()
+    mockMembershipsFailure(userId, 500)
     expect(await authService().isPlatformAdmin(jwt)).toBe(false)
   })
 

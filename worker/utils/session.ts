@@ -27,7 +27,7 @@ import { getStubForIdentity, getSigningKeyManager, verifySessionJwt as verifySes
 import { ID_ORG_AI_SESSION_AUDIENCE, isSessionAudience } from '../../src/sdk/auth/token-class'
 import { parseCookieValue } from './cookies'
 import { invalidateCachedToken } from './cache'
-import { listUserOrgMemberships } from '../../src/sdk/workos/upstream'
+import { fetchUserOrgMemberships, type WorkOSOrganizationMembership } from '../../src/sdk/workos/upstream'
 
 export const SESSION_ISSUER = 'https://id.org.ai'
 /** The `aud` of a browser-session JWT. A URN, so no resource server can be registered under it. */
@@ -36,6 +36,13 @@ export const SESSION_AUDIENCE = ID_ORG_AI_SESSION_AUDIENCE
 export const SESSION_TTL_SECONDS = 30 * 24 * 3600
 /** How long AuthService may cache an unprivileged session verification. Privileged ones are never cached. */
 export const SESSION_CACHE_TTL_SECONDS = 30
+
+/**
+ * How long a person's last WorkOS membership answer may stand in when WorkOS
+ * can't be asked (a 429, a 5xx, a network error). Past it, privilege is dropped.
+ */
+export const PRIVILEGE_STALE_IF_ERROR_MS = 5 * 60 * 1000
+const MEMBERSHIP_MEMORY_MAX = 1000
 
 /** WorkOS org roles that grant more than membership; re-read, never trusted from the token. */
 const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(['admin', 'owner'])
@@ -58,12 +65,17 @@ async function sha256Hex(value: string): Promise<string> {
 /**
  * Sign a session JWT for `claims.sub`, backed by a session record. Pass `sid`
  * to re-sign an existing session (an org switch); otherwise a new one starts.
+ *
+ * `SESSION_JWT_AUDIENCE=off` signs it without `aud` (the `sid` and its record
+ * stay): the lever to pull when a verifier that still reads any `aud` as an
+ * id_token turns up, since it would refuse every new sign-in.
  */
 export async function mintSessionJwt(env: Env, claims: AccessTokenClaims, opts: { sid?: string } = {}): Promise<string> {
   const sid = opts.sid ?? newSid()
   const expiresAt = (Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS) * 1000
   await getStubForIdentity(env, sessionIdentityId(claims.sub)).putBrowserSession({ identityId: sessionIdentityId(claims.sub), sid, expiresAt })
-  return getSigningKeyManager(env).sign({ ...claims, sid }, { issuer: SESSION_ISSUER, audience: SESSION_AUDIENCE, expiresIn: SESSION_TTL_SECONDS })
+  const audience = env.SESSION_JWT_AUDIENCE === 'off' ? undefined : SESSION_AUDIENCE
+  return getSigningKeyManager(env).sign({ ...claims, sid }, { issuer: SESSION_ISSUER, ...(audience ? { audience } : {}), expiresIn: SESSION_TTL_SECONDS })
 }
 
 /** Is this verified id.org.ai payload a browser session (ours, or one minted before `aud` existed)? */
@@ -177,6 +189,41 @@ export function claimsPrivilege(payload: jose.JWTPayload): boolean {
   return (stringArray(payload.roles) ?? []).some((r) => PRIVILEGED_ROLES.has(r))
 }
 
+/** Each person's last WorkOS membership answer, per isolate: what stands in when WorkOS can't be asked. */
+const lastMemberships = new Map<string, { at: number; rows: WorkOSOrganizationMembership[] }>()
+
+/** Forget every remembered membership answer (tests). */
+export function forgetMemberships(): void {
+  lastMemberships.clear()
+}
+
+/**
+ * The person's WorkOS memberships now. WorkOS is asked every time, so a change
+ * there shows on the very next check. When it can't be asked, the last answer
+ * stands in for up to PRIVILEGE_STALE_IF_ERROR_MS, so a 429 or an outage does
+ * not strip every admin; with no recent answer the result is empty (fails
+ * closed).
+ */
+async function liveMemberships(env: Env, sub: string): Promise<WorkOSOrganizationMembership[]> {
+  if (!sub || !env.WORKOS_API_KEY) return []
+  const rows = await fetchUserOrgMemberships(env.WORKOS_API_KEY, sub)
+  const now = Date.now()
+  if (rows) {
+    // Re-insert so the map stays in least-recently-answered order.
+    lastMemberships.delete(sub)
+    lastMemberships.set(sub, { at: now, rows })
+    if (lastMemberships.size > MEMBERSHIP_MEMORY_MAX) lastMemberships.delete(lastMemberships.keys().next().value!)
+    return rows
+  }
+  const last = lastMemberships.get(sub)
+  if (last && now - last.at <= PRIVILEGE_STALE_IF_ERROR_MS) {
+    console.warn(JSON.stringify({ event: 'session.privilege.stale', ageMs: now - last.at }))
+    return last.rows
+  }
+  console.warn(JSON.stringify({ event: 'session.privilege.unavailable' }))
+  return []
+}
+
 export interface SessionPrivilege {
   platformRole?: 'superadmin'
   roles?: string[]
@@ -189,8 +236,9 @@ export interface SessionPrivilege {
  * `admin`/`owner` role is re-read against the person's live WorkOS
  * memberships: superadmin needs an active membership in PLATFORM_ORG_ID (and
  * is never granted to a token that didn't claim it), and the org role is the
- * membership's current role in the token's org. Fails closed: no WorkOS key,
- * or a WorkOS error, drops the privilege.
+ * membership's current role in the token's org. Fails closed: no WorkOS key
+ * drops the privilege, and so does a WorkOS error once the person's last
+ * answer is older than PRIVILEGE_STALE_IF_ERROR_MS (see liveMemberships).
  */
 export async function rereadPrivilege(env: Env, payload: jose.JWTPayload): Promise<SessionPrivilege> {
   const roles = stringArray(payload.roles)
@@ -198,7 +246,7 @@ export async function rereadPrivilege(env: Env, payload: jose.JWTPayload): Promi
   if (!claimsPrivilege(payload)) return { roles, permissions }
 
   const sub = typeof payload.sub === 'string' ? payload.sub : ''
-  const memberships = sub && env.WORKOS_API_KEY ? await listUserOrgMemberships(env.WORKOS_API_KEY, sub) : []
+  const memberships = await liveMemberships(env, sub)
   const active = memberships.filter((m) => m.status === 'active')
 
   const platformRole =

@@ -8,7 +8,7 @@ import { Hono } from 'hono'
 import type { Env, Variables } from '../types'
 import { errorResponse, ErrorCode, errorMessage } from '../../src/sdk/errors'
 import { parseCookieValue, sessionCookieHeaders, clearSessionCookieHeaders } from '../utils/cookies'
-import { mintSessionJwt, verifySessionCookie, revokeSessionCookie, SESSION_TTL_SECONDS } from '../utils/session'
+import { mintSessionJwt, verifySessionCookie, revokeSessionCookie, revokeSessionJwt, SESSION_TTL_SECONDS } from '../utils/session'
 import { getStubForIdentity, resolveIdentityId } from '../middleware/tenant'
 import { renderPage } from '../ui/render'
 import { SignIn } from '../ui/screens/SignIn'
@@ -807,7 +807,9 @@ app.post('/api/session/organization', async (c) => {
     // Re-mint JWT with new organizationId
     const platformOrgId = c.env.PLATFORM_ORG_ID
     const isSuperadmin = !!(platformOrgId && body.organizationId === platformOrgId)
-    // Same session (same sid, same record), re-signed for the new org.
+    // Same session (same sid, same record), re-signed for the new org. A JWT
+    // from before sids has none, so this starts a new session.
+    const sid = typeof payload.sid === 'string' && payload.sid ? payload.sid : undefined
     const newJwt = await mintSessionJwt(
       c.env,
       {
@@ -826,8 +828,11 @@ app.post('/api/session/organization', async (c) => {
         ...(typeof payload.idp === 'string' ? { idp: payload.idp } : {}),
         ...(typeof payload.auth_time === 'number' ? { auth_time: payload.auth_time } : {}),
       },
-      { sid: typeof payload.sid === 'string' && payload.sid ? payload.sid : undefined },
+      { sid },
     )
+    // The pre-sid JWT is not that session: left alone it would outlive a later
+    // logout, which revokes only the new sid. It ends here.
+    if (!sid) await revokeSessionJwt(c.env, jwt)
 
     // Set updated cookie
     const cookieHeaders = sessionCookieHeaders(c.req.url, newJwt, { maxAge: SESSION_TTL_SECONDS, sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })
