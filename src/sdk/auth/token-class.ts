@@ -36,7 +36,7 @@ export const ID_ORG_AI_SESSION_AUDIENCE = 'urn:id.org.ai:session'
  * variants.
  *
  * Every id.org.ai check of the session audience calls this one function (the
- * classifier below, `isSessionPayload`, `isSessionCookieJwt`, and the `auth`
+ * classifier below, `checkSessionState`, `isSessionCookieJwt`, and the `auth`
  * worker's `isIdOrgAiSession`). The `orgai_auth_identity` edge snippet
  * (dot-do/snippets `src/auth-identity.ts`) carries a copy, since it cannot
  * import this; change both together.

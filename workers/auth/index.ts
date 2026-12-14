@@ -392,7 +392,7 @@ async function verifyToken(token: string, env: Env): Promise<VerifyResult> {
 function isIdOrgAiSession(token: string): boolean {
   try {
     const payload = jose.decodeJwt(token)
-    if (payload.iss !== 'https://id.org.ai') return false
+    if (payload.iss !== ID_ORG_AI_ISSUER) return false
     return isSessionAudience(payload.aud)
   } catch {
     return false

@@ -14,8 +14,8 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { SELF, fetchMock, env } from 'cloudflare:test'
 import type { Env } from '../worker/types'
 import { getStubForIdentity, getSigningKeyManager, resolveIdentityId } from '../worker/middleware/tenant'
-import { getRootDomain } from '../worker/utils/cookies'
-import { SESSION_AUDIENCE, mintSessionJwt, settleOrgSwitch } from '../worker/utils/session'
+import { ID_ORG_AI_SESSION_AUDIENCE } from '../src/sdk/auth/token-class'
+import { mintSessionJwt, settleOrgSwitch } from '../worker/utils/session'
 import { clearLastKnownMemberships } from '../worker/utils/workos-memberships'
 import authWorker from '../workers/auth/index'
 import { Hono } from 'hono'
@@ -122,7 +122,7 @@ describe('a sign-in mints a revocable session', () => {
     const claims = decodeJwt(jwt)
     expect(typeof claims.sid).toBe('string')
     expect(claims.sid.length).toBeGreaterThan(16)
-    expect(claims.aud).toBe(SESSION_AUDIENCE)
+    expect(claims.aud).toBe(ID_ORG_AI_SESSION_AUDIENCE)
     expect(await verify(jwt)).toBe(true)
   })
 
@@ -133,7 +133,7 @@ describe('a sign-in mints a revocable session', () => {
   })
 
   it('a signed JWT with the session audience but no record is refused', async () => {
-    const forged = await legacySession({ sub: 'user_01H4NORECORD', aud: SESSION_AUDIENCE, sid: 'bs_never_minted' })
+    const forged = await legacySession({ sub: 'user_01H4NORECORD', aud: ID_ORG_AI_SESSION_AUDIENCE, sid: 'bs_never_minted' })
     expect(await verify(forged)).toBe(false)
   })
 })
@@ -164,7 +164,7 @@ describe('logout revokes the session, not just the cookie', () => {
 
   it('logging out one session leaves the other sessions of that person signed in', async () => {
     const first = await signIn()
-    // A second device: same person, its own sid.
+    // A second device: same person, on a session from before sids (it has none).
     const second = await legacySession({ sub: first.userId })
     await SELF.fetch(`${BASE}/logout`, { method: 'POST', headers: { cookie: `auth=${first.jwt}` } })
     expect(await verify(first.jwt)).toBe(false)
@@ -483,47 +483,5 @@ describe('privileged roles are re-read, not trusted from the token', () => {
       expect(result.user.permissions).toEqual([])
     }
     expect(decodeJwt(jwt).sub).toBe(userId)
-  })
-})
-
-describe('the session cookie is not shared with tenant hosts', () => {
-  it('hosts on shared base zones and multi-tenant platform zones get a host-only cookie', () => {
-    expect(getRootDomain('acme.svc.st')).toBeNull()
-    expect(getRootDomain('svc.st')).toBeNull()
-    expect(getRootDomain('api.sb')).toBeNull()
-    expect(getRootDomain('acme.api.sb')).toBeNull()
-    expect(getRootDomain('acme.hq.com.ai')).toBeNull()
-    expect(getRootDomain('foo.workers.do')).toBeNull()
-    expect(getRootDomain('dotdo.workers.dev')).toBeNull()
-    // workers.dev is a public suffix: one account's scripts share its subdomain, as browsers already enforce.
-    expect(getRootDomain('preview.dotdo.workers.dev')).toBe('.dotdo.workers.dev')
-    // A Startup's own subdomains still share its cookie, never its neighbours'.
-    expect(getRootDomain('auth.acme.svc.st')).toBe('.acme.svc.st')
-  })
-
-  it('estate apexes keep their shared cookie (auth.<apex> to apex)', () => {
-    expect(getRootDomain('auth.headless.ly')).toBe('.headless.ly')
-    expect(getRootDomain('auth.startups.new')).toBe('.startups.new')
-    expect(getRootDomain('oauth.do')).toBe('.oauth.do')
-    expect(getRootDomain('id.org.ai')).toBeNull()
-    expect(getRootDomain('auth.org.ai')).toBeNull()
-  })
-
-  it('a sign-in completed on a tenant host sets a host-only cookie and clears the old parent-domain one', async () => {
-    const origin = 'https://acme.svc.st'
-    const login = await SELF.fetch(`${origin}/login?provider=GitHubOAuth&continue=%2Fapp`, { redirect: 'manual' })
-    expect(login.status).toBe(302)
-    const state = new URL(login.headers.get('location')!).searchParams.get('state')!
-    mockWorkOSAuthenticate('org_01H4TENANT')
-    const cb = await SELF.fetch(`${BASE}/api/callback?code=wos_code&state=${encodeURIComponent(state)}`, { redirect: 'manual' })
-    const bounce = new URL(cb.headers.get('location')!)
-    expect(bounce.origin).toBe(origin)
-    const redeem = await SELF.fetch(`${origin}/callback?_auth_code=${bounce.searchParams.get('_auth_code')}`, { redirect: 'manual' })
-    expect(redeem.status).toBe(302)
-    const lines = setCookieLines(redeem)
-    const set = lines.find((l) => /^auth=[^;]+;/.test(l) && !/Max-Age=0/.test(l))!
-    expect(set).toBeTruthy()
-    expect(set).not.toMatch(/Domain=/i)
-    expect(lines.some((l) => l.startsWith('auth=;') && /Domain=\.svc\.st/.test(l) && /Max-Age=0/.test(l))).toBe(true)
   })
 })

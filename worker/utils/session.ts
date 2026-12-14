@@ -5,7 +5,7 @@
  * `sid`, no `aud`, `platformRole: superadmin` baked in, and logout only
  * cleared the cookie. Now:
  *
- *   - every session JWT carries a `sid` and `aud: SESSION_AUDIENCE`, and the
+ *   - every session JWT carries a `sid` and `aud: ID_ORG_AI_SESSION_AUDIENCE`, and the
  *     `sid` names a record in the Person's own IdentityDO (`human:<sub>`);
  *   - logout revokes that record, freezing the identity revokes them all, and
  *     every verification (here, AuthService, /auth/verify) checks it;
@@ -23,15 +23,13 @@
 import * as jose from 'jose'
 import type { Env } from '../types'
 import type { AccessTokenClaims } from '../../src/sdk/jwt/signing'
-import { getStubForIdentity, getSigningKeyManager, verifySessionJwt as verifySessionClassJwt } from '../middleware/tenant'
+import { getStubForIdentity, getSigningKeyManager, verifySessionJwt } from '../middleware/tenant'
+import { CANONICAL_AUTH_ORIGIN } from '../../src/sdk/auth'
 import { ID_ORG_AI_SESSION_AUDIENCE, isSessionAudience } from '../../src/sdk/auth/token-class'
 import { parseCookieValue } from './cookies'
 import { invalidateCachedToken } from './cache'
 import { membershipsOrLastKnown } from './workos-memberships'
 
-export const SESSION_ISSUER = 'https://id.org.ai'
-/** The `aud` of a browser-session JWT. A URN, so no resource server can be registered under it. */
-export const SESSION_AUDIENCE = ID_ORG_AI_SESSION_AUDIENCE
 /** The JWT's lifetime. Privilege inside it is re-read at every verification. */
 export const SESSION_TTL_SECONDS = 30 * 24 * 3600
 /** How long AuthService may cache an unprivileged session verification. Privileged ones are never cached. */
@@ -67,24 +65,30 @@ export async function mintSessionJwt(env: Env, claims: AccessTokenClaims, opts: 
   const sid = opts.sid ?? newSid()
   const expiresAt = (Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS) * 1000
   await getStubForIdentity(env, sessionIdentityId(claims.sub)).putBrowserSession({ identityId: sessionIdentityId(claims.sub), sid, expiresAt })
-  const audience = env.SESSION_JWT_AUDIENCE === 'off' ? undefined : SESSION_AUDIENCE
-  return getSigningKeyManager(env).sign({ ...claims, sid }, { issuer: SESSION_ISSUER, ...(audience ? { audience } : {}), expiresIn: SESSION_TTL_SECONDS })
+  const audience = env.SESSION_JWT_AUDIENCE === 'off' ? undefined : ID_ORG_AI_SESSION_AUDIENCE
+  return getSigningKeyManager(env).sign({ ...claims, sid }, { issuer: CANONICAL_AUTH_ORIGIN, ...(audience ? { audience } : {}), expiresIn: SESSION_TTL_SECONDS })
 }
 
-/** Is this verified id.org.ai payload a browser session (ours, or one minted before `aud` existed)? */
-export function isSessionPayload(payload: jose.JWTPayload): boolean {
-  return isSessionAudience(payload.aud)
+/** The payload's `sid`, when it has one. A session JWT minted before sids existed has none. */
+export function sidOf(payload: jose.JWTPayload): string | undefined {
+  return typeof payload.sid === 'string' && payload.sid ? payload.sid : undefined
+}
+
+/** The JWT in the request's `auth` cookie, or null. */
+function authCookieJwt(request: Request): string | null {
+  const cookie = request.headers.get('cookie')
+  return cookie ? parseCookieValue(cookie, 'auth') : null
 }
 
 /**
- * Is the session still good: not logged out, not frozen, not expired? Answers
- * true for id.org.ai JWTs that are not sessions. Fails closed when the record
- * can't be read.
+ * True for an id.org.ai JWT that is not a session, and for a session that is
+ * still good: not logged out, not frozen, not expired. Fails closed when the
+ * record can't be read.
  */
 export async function checkSessionState(env: Env, payload: jose.JWTPayload, token: string): Promise<boolean> {
-  if (!isSessionPayload(payload)) return true
+  if (!isSessionAudience(payload.aud)) return true
   if (typeof payload.sub !== 'string' || !payload.sub) return false
-  const sid = typeof payload.sid === 'string' && payload.sid ? payload.sid : undefined
+  const sid = sidOf(payload)
   // We never sign the session audience without a sid.
   if (!sid && payload.aud !== undefined) return false
   try {
@@ -106,9 +110,9 @@ export async function checkSessionState(env: Env, payload: jose.JWTPayload, toke
  * Signature, issuer and expiry, and the session class (security review H2):
  * an id_token or access token placed in the cookie is never a session.
  */
-async function verifySignature(env: Env, token: string): Promise<jose.JWTPayload | null> {
+async function verifySessionClass(env: Env, token: string): Promise<jose.JWTPayload | null> {
   try {
-    return await verifySessionClassJwt(token, env)
+    return await verifySessionJwt(token, env)
   } catch {
     return null
   }
@@ -119,7 +123,7 @@ async function verifySignature(env: Env, token: string): Promise<jose.JWTPayload
  * class) and its session record. Null when any check fails.
  */
 export async function verifyLiveSessionJwt(env: Env, token: string): Promise<jose.JWTPayload | null> {
-  const payload = await verifySignature(env, token)
+  const payload = await verifySessionClass(env, token)
   if (!payload) return null
   return (await checkSessionState(env, payload, token)) ? payload : null
 }
@@ -133,8 +137,7 @@ const cookieVerdicts = new WeakMap<Request, Promise<jose.JWTPayload | null>>()
 export function verifySessionCookie(request: Request, env: Env): Promise<jose.JWTPayload | null> {
   let verdict = cookieVerdicts.get(request)
   if (!verdict) {
-    const cookie = request.headers.get('cookie')
-    const jwt = cookie ? parseCookieValue(cookie, 'auth') : null
+    const jwt = authCookieJwt(request)
     verdict = jwt ? verifyLiveSessionJwt(env, jwt) : Promise.resolve(null)
     cookieVerdicts.set(request, verdict)
   }
@@ -148,10 +151,10 @@ export function verifySessionCookie(request: Request, env: Env): Promise<jose.JW
  */
 export async function revokeSessionJwt(env: Env, token: string): Promise<void> {
   try {
-    const payload = await verifySignature(env, token)
-    if (!payload || !isSessionPayload(payload) || typeof payload.sub !== 'string' || !payload.sub) return
+    const payload = await verifySessionClass(env, token)
+    if (!payload || !isSessionAudience(payload.aud) || typeof payload.sub !== 'string' || !payload.sub) return
     const identityId = sessionIdentityId(payload.sub)
-    const sid = typeof payload.sid === 'string' && payload.sid ? payload.sid : undefined
+    const sid = sidOf(payload)
     await getStubForIdentity(env, identityId).revokeBrowserSession(
       sid
         ? { identityId, sid }
@@ -194,8 +197,7 @@ export async function settleOrgSwitch(env: Env, oldJwt: string, newJwt: string, 
 
 /** Revoke the session in the request's `auth` cookie, if any. */
 export async function revokeSessionCookie(request: Request, env: Env): Promise<void> {
-  const cookie = request.headers.get('cookie')
-  const jwt = cookie ? parseCookieValue(cookie, 'auth') : null
+  const jwt = authCookieJwt(request)
   if (jwt) await revokeSessionJwt(env, jwt)
 }
 

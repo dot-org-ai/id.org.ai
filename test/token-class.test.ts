@@ -5,16 +5,11 @@
  */
 import { describe, it, expect } from 'vitest'
 import { idOrgAiTokenClass, isSessionAudience, ID_ORG_AI_SESSION_AUDIENCE } from '../src/sdk/auth/token-class'
-import { SESSION_AUDIENCE, isSessionPayload } from '../worker/utils/session'
 import { isSessionCookieJwt } from '../worker/utils/browser-session'
 
 const JWT = { typ: 'JWT' }
 
 describe('idOrgAiTokenClass', () => {
-  it('the worker mints the audience the classifier accepts', () => {
-    expect(SESSION_AUDIENCE).toBe(ID_ORG_AI_SESSION_AUDIENCE)
-  })
-
   it('a session with the session audience (the string we sign) is a session', () => {
     expect(idOrgAiTokenClass(JWT, { aud: ID_ORG_AI_SESSION_AUDIENCE })).toBe('session')
   })
@@ -67,7 +62,6 @@ describe('isSessionAudience is the one session-audience rule', () => {
   it.each(cases)('aud %s: every check agrees', (_label, payload, expected) => {
     expect(isSessionAudience(payload.aud)).toBe(expected)
     expect(idOrgAiTokenClass(JWT, payload) === 'session').toBe(expected)
-    expect(isSessionPayload(payload)).toBe(expected)
     expect(isSessionCookieJwt(cookieJwt(payload))).toBe(expected)
   })
 })

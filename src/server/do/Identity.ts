@@ -86,6 +86,12 @@ export interface IdentityEnv {
 const BROWSER_SESSION_PREFIX = 'browser-session:'
 const BROWSER_SESSION_REVOKED_PREFIX = 'browser-session-revoked:'
 const BROWSER_SESSIONS_NOT_BEFORE_PREFIX = 'browser-sessions-not-before:'
+/**
+ * The lifetime of a browser-session JWT (the worker's SESSION_TTL_SECONDS,
+ * which signs it). A revocation kept by token hash must outlive the token, so
+ * the two change together.
+ */
+const BROWSER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 interface BrowserSessionRecord {
   identityId: string
@@ -525,7 +531,7 @@ export class IdentityDO extends DurableObject<IdentityEnv> {
 
   async putBrowserSession(input: BrowserSessionInput): Promise<void> {
     const key = `${BROWSER_SESSION_PREFIX}${input.sid}`
-    const existing = (await this.ctx.storage.get(key)) as BrowserSessionRecord | undefined
+    const existing = await this.ctx.storage.get<BrowserSessionRecord>(key)
     // An org switch re-signs the same session: extend it, never revive one.
     if (existing && (existing.identityId !== input.identityId || existing.revokedAt)) return
     const now = Date.now()
@@ -542,7 +548,7 @@ export class IdentityDO extends DurableObject<IdentityEnv> {
     if (identity?.frozen === true) return { valid: false, reason: 'frozen' }
     const now = Date.now()
     if (input.sid) {
-      const rec = (await this.ctx.storage.get(`${BROWSER_SESSION_PREFIX}${input.sid}`)) as BrowserSessionRecord | undefined
+      const rec = await this.ctx.storage.get<BrowserSessionRecord>(`${BROWSER_SESSION_PREFIX}${input.sid}`)
       if (!rec || rec.identityId !== input.identityId) return { valid: false, reason: 'unknown' }
       if (rec.revokedAt) return { valid: false, reason: 'revoked' }
       if (rec.expiresAt <= now) return { valid: false, reason: 'expired' }
@@ -562,14 +568,14 @@ export class IdentityDO extends DurableObject<IdentityEnv> {
     const now = Date.now()
     if (input.sid) {
       const key = `${BROWSER_SESSION_PREFIX}${input.sid}`
-      const rec = (await this.ctx.storage.get(key)) as BrowserSessionRecord | undefined
+      const rec = await this.ctx.storage.get<BrowserSessionRecord>(key)
       if (rec && rec.identityId === input.identityId && !rec.revokedAt) {
         await this.ctx.storage.put(key, { ...rec, revokedAt: now } satisfies BrowserSessionRecord)
       }
       return
     }
     if (input.tokenHash) {
-      const expiresAt = typeof input.expiresAt === 'number' ? input.expiresAt : now + 30 * 24 * 60 * 60 * 1000
+      const expiresAt = typeof input.expiresAt === 'number' ? input.expiresAt : now + BROWSER_SESSION_TTL_MS
       await this.ctx.storage.put(`${BROWSER_SESSION_REVOKED_PREFIX}${input.tokenHash}`, { expiresAt })
     }
   }

@@ -114,7 +114,7 @@ describe('verifyToken (core primitive)', () => {
     // 'A' <-> 'B' when the meaningful bits are already 0) is sometimes a
     // no-op and the "tampered" signature verifies anyway. Decoding, XORing a
     // full byte in the middle of the buffer, and re-encoding always changes
-    // the bytes verifySignature() actually sees.
+    // the bytes verifySessionClass() actually sees.
     const sig = parts[2]!
     const sigBytes = base64UrlToBytes(sig)
     const mid = Math.floor(sigBytes.length / 2)
@@ -200,7 +200,7 @@ describe('verifyToken (core primitive)', () => {
 describe('POST /auth/verify (HTTP wire surface)', () => {
   // Inject the test JWKS and a session check that finds every session live,
   // so the endpoint runs without a Durable Object.
-  const app = createAuthVerifyApp(async () => jwks, async () => true)
+  const app = createAuthVerifyApp(async () => jwks, { checkSession: async () => true })
   const env = {} as Env
 
   async function post(body: unknown): Promise<Response> {
@@ -225,7 +225,7 @@ describe('POST /auth/verify (HTTP wire surface)', () => {
   })
 
   it('returns 401 for a validly signed session that was logged out or frozen (H4)', async () => {
-    const revokedApp = createAuthVerifyApp(async () => jwks, async () => false)
+    const revokedApp = createAuthVerifyApp(async () => jwks, { checkSession: async () => false })
     const token = await mint({ sub: 'user_42' })
     const res = await revokedApp.fetch(
       new Request('https://id.org.ai/auth/verify', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token }) }),

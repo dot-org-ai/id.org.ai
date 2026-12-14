@@ -5,10 +5,12 @@
  * before the authenticateRequest middleware.
  */
 import { Hono } from 'hono'
+import type { Context } from 'hono'
+import type { JWTPayload } from 'jose'
 import type { Env, Variables } from '../types'
 import { errorResponse, ErrorCode, errorMessage } from '../../src/sdk/errors'
 import { parseCookieValue, sessionCookieHeaders, clearSessionCookieHeaders } from '../utils/cookies'
-import { mintSessionJwt, verifySessionCookie, revokeSessionCookie, settleOrgSwitch, SESSION_TTL_SECONDS } from '../utils/session'
+import { mintSessionJwt, verifySessionCookie, revokeSessionCookie, settleOrgSwitch, sidOf, SESSION_TTL_SECONDS } from '../utils/session'
 import { getStubForIdentity, resolveIdentityId } from '../middleware/tenant'
 import { renderPage } from '../ui/render'
 import { SignIn } from '../ui/screens/SignIn'
@@ -83,6 +85,29 @@ export const AUTH_CODE_MAX_AGE_MS = 60 * 1000
 const AUTH_CODE_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>()
+
+type AuthContext = Context<{ Bindings: Env; Variables: Variables }>
+
+/** The Set-Cookie headers that carry `jwt` as this request's session, on its host and its shared zones. */
+function sessionCookiesFor(c: AuthContext, jwt: string) {
+  return sessionCookieHeaders(c.req.url, jwt, { maxAge: SESSION_TTL_SECONDS, sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })
+}
+
+/** The Set-Cookie headers that clear the session cookie everywhere sessionCookiesFor sets it. */
+function clearedSessionCookiesFor(c: AuthContext) {
+  return clearSessionCookieHeaders(c.req.url, { sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })
+}
+
+/**
+ * The live session behind the request's `auth` cookie: signature, issuer,
+ * expiry, and the session record (logout, freeze: H4). Throws when there is
+ * none, which each route's catch turns into its own signed-out answer.
+ */
+async function requireLiveSession(c: AuthContext): Promise<JWTPayload> {
+  const payload = await verifySessionCookie(c.req.raw, c.env)
+  if (!payload) throw new Error('no live session')
+  return payload
+}
 
 // ── WorkOS Login Flow (no auth required) ─────────────────────────────────────
 // Human authentication via WorkOS AuthKit (SSO, social login, MFA).
@@ -235,7 +260,7 @@ app.get('/callback', async (c) => {
   }
 
   // Set cookie on the requesting domain (e.g. apis.do)
-  const cookieHeaders = sessionCookieHeaders(c.req.url, jwt, { maxAge: SESSION_TTL_SECONDS, sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })
+  const cookieHeaders = sessionCookiesFor(c, jwt)
 
   const redirectTo = isSafeRedirectUrl(continueUrl) ? continueUrl : '/'
   const headers = new Headers({ Location: redirectTo })
@@ -585,7 +610,7 @@ export async function finishWorkOSSignIn(
   }
 
   // ── Same-origin (id.org.ai or oauth.do direct login): set cookie directly ─
-  const cookieHeaders = sessionCookieHeaders(c.req.url, jwt, { maxAge: SESSION_TTL_SECONDS, sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })
+  const cookieHeaders = sessionCookiesFor(c, jwt)
 
   const headers = new Headers({ Location: continueUrl })
   for (const cookie of cookieHeaders) {
@@ -617,7 +642,7 @@ app.get('/logout', async (c) => {
     console.warn(JSON.stringify({ event: `logout.return.${returnDecision.outcome}`, host: returnDecision.host }))
   }
   const returnUrl = returnDecision.url ?? '/'
-  const clearCookies = clearSessionCookieHeaders(c.req.url, { sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })
+  const clearCookies = clearedSessionCookiesFor(c)
 
   const headers = new Headers({ Location: returnUrl })
   for (const cookie of clearCookies) {
@@ -640,7 +665,7 @@ app.post('/logout', async (c) => {
   // Revoke the session itself, not just this browser's copy of it (H4).
   await revokeSessionCookie(c.req.raw, c.env)
 
-  const clearCookies = clearSessionCookieHeaders(c.req.url, { sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })
+  const clearCookies = clearedSessionCookiesFor(c)
 
   const headers = new Headers({ 'Content-Type': 'application/json' })
   for (const cookie of clearCookies) {
@@ -659,9 +684,7 @@ app.get('/api/me', async (c) => {
   if (!jwt) return c.json({ authenticated: false }, 200)
 
   try {
-    // Signature, issuer, expiry, and the session record (logout, freeze: H4).
-    const payload = await verifySessionCookie(c.req.raw, c.env)
-    if (!payload) throw new Error('no live session')
+    const payload = await requireLiveSession(c)
 
     return c.json({
       authenticated: true,
@@ -690,9 +713,7 @@ app.get('/api/session', async (c) => {
   if (!jwt) return c.json({ error: 'Unauthorized' }, 401)
 
   try {
-    // Signature, issuer, expiry, and the session record (logout, freeze: H4).
-    const payload = await verifySessionCookie(c.req.raw, c.env)
-    if (!payload) throw new Error('no live session')
+    const payload = await requireLiveSession(c)
 
     const fullName = (payload.name as string) || ''
     const nameParts = fullName.trim().split(/\s+/)
@@ -705,7 +726,7 @@ app.get('/api/session', async (c) => {
     const permissions = (payload.permissions as string[]) || []
 
     // Roll cookie for sliding expiry
-    const cookieHeaders = sessionCookieHeaders(c.req.url, jwt, { maxAge: SESSION_TTL_SECONDS, sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })
+    const cookieHeaders = sessionCookiesFor(c, jwt)
 
     const headers = new Headers({ 'Content-Type': 'application/json' })
     for (const ch of cookieHeaders) {
@@ -743,9 +764,7 @@ app.get('/api/widget-token', async (c) => {
   if (!jwt) return c.json({ error: 'Unauthorized' }, 401)
 
   try {
-    // Signature, issuer, expiry, and the session record (logout, freeze: H4).
-    const payload = await verifySessionCookie(c.req.raw, c.env)
-    if (!payload) throw new Error('no live session')
+    const payload = await requireLiveSession(c)
 
     if (!payload.sub) return c.json({ error: 'Unauthorized' }, 401)
 
@@ -780,9 +799,7 @@ app.post('/api/session/organization', async (c) => {
   }
 
   try {
-    // Signature, issuer, expiry, and the session record (logout, freeze: H4).
-    const payload = await verifySessionCookie(c.req.raw, c.env)
-    if (!payload) throw new Error('no live session')
+    const payload = await requireLiveSession(c)
 
     // Validate the user is a member of the target org, and take their role there:
     // roles and permissions belong to an organization, so the previous org's
@@ -809,7 +826,7 @@ app.post('/api/session/organization', async (c) => {
     const isSuperadmin = !!(platformOrgId && body.organizationId === platformOrgId)
     // Same session (same sid, same record), re-signed for the new org. A JWT
     // from before sids has none, so this starts a new session.
-    const sid = typeof payload.sid === 'string' && payload.sid ? payload.sid : undefined
+    const sid = sidOf(payload)
     const newJwt = await mintSessionJwt(
       c.env,
       {
@@ -835,7 +852,7 @@ app.post('/api/session/organization', async (c) => {
     if (!(await settleOrgSwitch(c.env, jwt, newJwt, { hadSid: !!sid }))) throw new Error('no live session')
 
     // Set updated cookie
-    const cookieHeaders = sessionCookieHeaders(c.req.url, newJwt, { maxAge: SESSION_TTL_SECONDS, sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })
+    const cookieHeaders = sessionCookiesFor(c, newJwt)
 
     const headers = new Headers({ 'Content-Type': 'application/json' })
     for (const ch of cookieHeaders) {
@@ -887,7 +904,7 @@ app.post('/api/logout', async (c) => {
   // Revoke the session itself, not just this browser's copy of it (H4).
   await revokeSessionCookie(c.req.raw, c.env)
 
-  const clearCookies = clearSessionCookieHeaders(c.req.url, { sharedZones: c.env.SESSION_COOKIE_SHARED_ZONES })
+  const clearCookies = clearedSessionCookiesFor(c)
 
   const headers = new Headers({ 'Content-Type': 'application/json' })
   for (const cookie of clearCookies) {

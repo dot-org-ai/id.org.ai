@@ -83,13 +83,29 @@ export function buildClearAuthCookieHeaders(opts: { secure: boolean; domain: str
 // those are treated as public suffixes (security review H4). On localhost or
 // an IP, Domain is omitted (exact host).
 
-export function getRootDomain(rawHostname: string, extraSharedZones?: string | null): string | null {
+/**
+ * The labels of a hostname that can have a parent domain. Null for an IP
+ * address (127.0.0.1 in local development, [::1]), localhost, or any other
+ * single-label host.
+ */
+function domainLabels(rawHostname: string): { hostname: string; parts: string[] } | null {
   // Canonical spelling: `id.org.ai.` must not become Domain=.ai.
   const hostname = canonicalHostname(rawHostname)
-  // An IP address (127.0.0.1 in local development, [::1]) has no parent domain.
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':') || hostname.startsWith('[')) return null
   const parts = hostname.split('.')
-  if (parts.length < 2) return null // localhost or single-part hostname
+  return parts.length < 2 ? null : { hostname, parts }
+}
+
+/**
+ * The `Domain` attribute for a session cookie set on this host, or null for a
+ * host-only cookie. It is the widest parent the host's owner alone controls:
+ * the registrable domain under a listed shared zone or public suffix, the
+ * last two labels otherwise. Despite the name it is not always a root domain.
+ */
+export function getRootDomain(rawHostname: string, extraSharedZones?: string | null): string | null {
+  const labels = domainLabels(rawHostname)
+  if (!labels) return null
+  const { hostname, parts } = labels
   const suffixes = sharedZones(extraSharedZones)
   if (suffixes.has(hostname)) return null // the shared zone itself (api.sb, svc.st)
   // The longest listed suffix wins: acme.hq.com.ai is under hq.com.ai, not com.ai.
@@ -108,10 +124,9 @@ export function getRootDomain(rawHostname: string, extraSharedZones?: string | n
  * suffixes aside). Used only to clear a cookie a browser may still hold there.
  */
 function legacyRootDomain(rawHostname: string): string | null {
-  const hostname = canonicalHostname(rawHostname)
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':') || hostname.startsWith('[')) return null
-  const parts = hostname.split('.')
-  if (parts.length < 2) return null
+  const labels = domainLabels(rawHostname)
+  if (!labels) return null
+  const { parts } = labels
   const lastTwo = parts.slice(-2).join('.')
   if (['org.ai', 'co.uk', 'com.au', 'co.jp'].includes(lastTwo)) {
     if (parts.length <= 3) return null
@@ -121,29 +136,28 @@ function legacyRootDomain(rawHostname: string): string | null {
 }
 
 /**
+ * Where a request's session cookie lives: its Secure flag, its Domain (see
+ * getRootDomain), and the pre-H4 parent domain when that is a different one.
+ */
+function sessionCookieScope(requestUrl: string, extraSharedZones?: string | null): { secure: boolean; domain: string | null; legacy: string | null } {
+  const url = new URL(requestUrl)
+  const domain = getRootDomain(url.hostname, extraSharedZones)
+  const legacy = legacyRootDomain(url.hostname)
+  return { secure: url.protocol === 'https:', domain, legacy: legacy !== domain ? legacy : null }
+}
+
+/**
  * Set-Cookie headers that put the session JWT on the request's host (see
  * getRootDomain), clearing first any copy an earlier release left on a wider
  * parent domain, which would otherwise shadow or outlive it.
  */
 export function sessionCookieHeaders(requestUrl: string, jwt: string, opts: { maxAge: number; sharedZones?: string | null }): string[] {
-  const url = new URL(requestUrl)
-  const secure = url.protocol === 'https:'
-  const domain = getRootDomain(url.hostname, opts.sharedZones)
-  const legacy = legacyRootDomain(url.hostname)
-  return [
-    ...(legacy && legacy !== domain ? buildClearAuthCookieHeaders({ secure, domain: legacy }) : []),
-    ...buildAuthCookieHeaders(jwt, { secure, domain, maxAge: opts.maxAge }),
-  ]
+  const { secure, domain, legacy } = sessionCookieScope(requestUrl, opts.sharedZones)
+  return [...(legacy ? buildClearAuthCookieHeaders({ secure, domain: legacy }) : []), ...buildAuthCookieHeaders(jwt, { secure, domain, maxAge: opts.maxAge })]
 }
 
 /** Set-Cookie headers that clear the session cookie on the request's host, and on the pre-H4 parent domain. */
 export function clearSessionCookieHeaders(requestUrl: string, opts: { sharedZones?: string | null } = {}): string[] {
-  const url = new URL(requestUrl)
-  const secure = url.protocol === 'https:'
-  const domain = getRootDomain(url.hostname, opts.sharedZones)
-  const legacy = legacyRootDomain(url.hostname)
-  return [
-    ...buildClearAuthCookieHeaders({ secure, domain }),
-    ...(legacy && legacy !== domain ? buildClearAuthCookieHeaders({ secure, domain: legacy }) : []),
-  ]
+  const { secure, domain, legacy } = sessionCookieScope(requestUrl, opts.sharedZones)
+  return [...buildClearAuthCookieHeaders({ secure, domain }), ...(legacy ? buildClearAuthCookieHeaders({ secure, domain: legacy }) : [])]
 }

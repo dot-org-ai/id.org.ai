@@ -11,10 +11,11 @@
  *   - platform zones that serve many tenants or previews (workers.do custom
  *     hostnames, workers.dev, pages.dev);
  *   - the builder base zones, where Startups get `name.zone`. Source of truth:
- *     ~/projects/domains/data/builder.tsv (all classes, as of af15f99). A zone
- *     added there and not here falls back to the old parent-domain cookie, so
- *     keep this list in step, or extend it at deploy with
- *     SESSION_COOKIE_SHARED_ZONES (comma-separated).
+ *     the builder base-zone list maintained in the domains repo
+ *     (data/builder.tsv, all classes, as of af15f99); this list is a copy. A
+ *     zone added there and not here falls back to the old parent-domain
+ *     cookie, so update this copy when that list changes, or extend it at
+ *     deploy with SESSION_COOKIE_SHARED_ZONES (comma-separated).
  */
 
 const PUBLIC_SUFFIXES = [

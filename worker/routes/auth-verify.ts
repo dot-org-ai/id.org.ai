@@ -44,6 +44,16 @@ export interface VerifyIdentityOptions {
 export type SessionChecker = (env: Env, payload: jose.JWTPayload, token: string) => Promise<boolean>
 
 /**
+ * What the worker itself may set on a verification, beyond what a caller
+ * sends. Kept apart from VerifyIdentityOptions, which crosses RPC: a caller
+ * must never be able to supply the session check.
+ */
+export interface VerifyIdentityInternalOptions extends VerifyIdentityOptions {
+  /** Stand-in for the session-record check. Tests only. */
+  checkSession?: SessionChecker
+}
+
+/**
  * Verify an id.org.ai-issued JWT against our live signing keys. Pins the
  * canonical issuer and never throws. Shared by the RPC entrypoint and the
  * HTTP endpoint.
@@ -52,9 +62,9 @@ export async function verifyIdentityTokenWithEnv(
   token: string,
   env: Env,
   resolveJwks: JwksResolver = defaultJwksResolver,
-  options: VerifyIdentityOptions = {},
-  checkSession: SessionChecker = checkSessionState,
+  options: VerifyIdentityInternalOptions = {},
 ): Promise<VerifyTokenResult> {
+  const checkSession = options.checkSession ?? checkSessionState
   // Separate a SERVER-side failure (JWKS/signing-key manager unavailable) from a
   // TOKEN-side failure. A server failure must not be dressed up as "invalid
   // token" (a 401) nor leak the raw internal error — it returns the stable
@@ -83,7 +93,7 @@ export async function verifyIdentityTokenWithEnv(
  * Build the `/auth/verify` Hono app. `resolveJwks` defaults to the
  * signing-key manager; tests inject a fixed JWKS.
  */
-export function createAuthVerifyApp(resolveJwks: JwksResolver = defaultJwksResolver, checkSession: SessionChecker = checkSessionState) {
+export function createAuthVerifyApp(resolveJwks: JwksResolver = defaultJwksResolver, opts: { checkSession?: SessionChecker } = {}) {
   const app = new Hono<{ Bindings: Env; Variables: Variables }>()
 
   app.post('/auth/verify', async (c) => {
@@ -103,7 +113,7 @@ export function createAuthVerifyApp(resolveJwks: JwksResolver = defaultJwksResol
     if (audience === null) {
       return c.json({ valid: false, error: 'audience must be a non-empty string or array of strings' } satisfies VerifyTokenResult, 400)
     }
-    const result = await verifyIdentityTokenWithEnv(token, c.env, resolveJwks, { audience }, checkSession)
+    const result = await verifyIdentityTokenWithEnv(token, c.env, resolveJwks, { audience, checkSession: opts.checkSession })
     if (!result.valid && result.error === 'jwks_unavailable') {
       // Server-side verification substrate is down — 503, not a token 401, and
       // a generic client message (the real cause is already logged).
