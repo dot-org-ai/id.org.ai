@@ -235,6 +235,27 @@ describe('POST /auth/verify (HTTP wire surface)', () => {
     expect(((await res.json()) as { valid: boolean }).valid).toBe(false)
   })
 
+  it('only a session reaches the session check: a token with no aud, verified for an audience, is refused before it', async () => {
+    let asked = 0
+    const countingApp = createAuthVerifyApp(async () => jwks, {
+      checkSession: async () => {
+        asked++
+        return true
+      },
+    })
+    const token = await mint({ sub: 'user_42' })
+    const res = await countingApp.fetch(
+      new Request('https://id.org.ai/auth/verify', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token, audience: 'https://api.example.com' }),
+      }),
+      env,
+    )
+    expect(res.status).toBe(401)
+    expect(asked).toBe(0)
+  })
+
   it('returns 401 for an EXPIRED token', async () => {
     const token = await mint({ sub: 'user_42' }, { expiresIn: -3600 })
     const res = await post({ token })

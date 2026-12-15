@@ -45,8 +45,8 @@ function authCookie(res: Response): string {
 }
 
 let seq = 0
-function mockWorkOSAuthenticate(orgId: string): string {
-  const id = `user_01H4SESSION${++seq}`
+function mockWorkOSAuthenticate(orgId: string, asUser?: string): string {
+  const id = asUser ?? `user_01H4SESSION${++seq}`
   fetchMock
     .get(WORKOS)
     .intercept({ method: 'POST', path: '/user_management/authenticate' })
@@ -315,6 +315,20 @@ describe('freezing an identity revokes its sessions', () => {
       expect((await SELF.fetch(`${BASE}/api/session`, { headers: { cookie: `auth=${token}` } })).status).toBe(401)
     }
     expect(await resolveIdentityId(new Request(`${BASE}/x`, { headers: { cookie: `auth=${jwt}` } }), env as unknown as Env)).toBeNull()
+  })
+
+  it('a frozen person who signs in again is told so, and gets no cookie to loop on', async () => {
+    const { userId } = await signIn()
+    const stub = getStubForIdentity(env as unknown as Env, `human:${userId}`)
+    await stub.freezeIdentity(`human:${userId}`)
+
+    const login = await SELF.fetch(`${BASE}/login?provider=GitHubOAuth`, { redirect: 'manual' })
+    const state = new URL(login.headers.get('location')!).searchParams.get('state')!
+    mockWorkOSAuthenticate('org_01H4TENANT', userId)
+    const cb = await SELF.fetch(`${BASE}/api/callback?code=wos_code&state=${encodeURIComponent(state)}`, { redirect: 'manual' })
+
+    expect(cb.status).toBe(403)
+    expect(setCookieLines(cb).some((line) => /^auth=ey/.test(line))).toBe(false)
   })
 })
 

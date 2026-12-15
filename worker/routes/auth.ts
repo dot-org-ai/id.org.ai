@@ -10,7 +10,7 @@ import type { JWTPayload } from 'jose'
 import type { Env, Variables } from '../types'
 import { errorResponse, ErrorCode, errorMessage } from '../../src/sdk/errors'
 import { parseCookieValue, sessionCookieHeaders, clearSessionCookieHeaders } from '../utils/cookies'
-import { mintSessionJwt, verifySessionCookie, revokeSessionCookie, settleOrgSwitch, sidOf, SESSION_TTL_SECONDS } from '../utils/session'
+import { mintSessionJwt, verifyLiveSessionJwt, revokeSessionJwt, verifySessionCookie, revokeSessionCookie, settleOrgSwitch, sidOf, SESSION_TTL_SECONDS } from '../utils/session'
 import { getStubForIdentity, resolveIdentityId } from '../middleware/tenant'
 import { renderPage } from '../ui/render'
 import { SignIn } from '../ui/screens/SignIn'
@@ -578,6 +578,14 @@ export async function finishWorkOSSignIn(
       auth_time: Math.floor(Date.now() / 1000),
     },
   )
+
+  // A session that is already refused (the account is frozen) gets no cookie:
+  // every page would turn it away and send the browser back to sign in, and
+  // WorkOS would sign it straight back in, round and round.
+  if (!(await verifyLiveSessionJwt(c.env, jwt))) {
+    await revokeSessionJwt(c.env, jwt)
+    return errorResponse(c, 403, ErrorCode.Forbidden, 'This account cannot sign in. Contact support.')
+  }
 
   const continueUrl = opts.continueUrl
 
