@@ -17,7 +17,7 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import * as jose from 'jose'
-import { isIdOrgAiSessionToken } from '../../src/sdk/auth/token-class'
+import { isIdOrgAiSessionToken, isSessionAudience } from '../../src/sdk/auth/token-class'
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
@@ -369,6 +369,12 @@ async function verifyToken(token: string, env: Env): Promise<VerifyResult> {
     result = await delegateToOAuth(token, env)
   } else if (token.includes('.')) {
     result = await verifyJWT(token, env)
+    // An id.org.ai browser session (the `auth` cookie JWT): whether it was
+    // logged out or frozen, and the privilege it still has, live in id.org.ai
+    // (security review H4). Ask it, and don't cache its answer here: it
+    // caches briefly itself, and never when privilege is claimed.
+    // Unbound, the record can't be asked: refused, not taken on its signature.
+    if (result.valid && isIdOrgAiSession(token)) return await delegateToOAuth(token, env)
   } else if (env.ADMIN_TOKEN) {
     result = await verifyAdminToken(token, env)
   } else {
@@ -380,6 +386,17 @@ async function verifyToken(token: string, env: Env): Promise<VerifyResult> {
 
   await cacheResult(token, result)
   return result
+}
+
+/** Is this (already verified) JWT an id.org.ai browser session, current or minted before `aud` existed? */
+function isIdOrgAiSession(token: string): boolean {
+  try {
+    const payload = jose.decodeJwt(token)
+    if (payload.iss !== ID_ORG_AI_ISSUER) return false
+    return isSessionAudience(payload.aud)
+  } catch {
+    return false
+  }
 }
 
 /**
