@@ -29,7 +29,7 @@ pnpm build                # Build all (src + worker + action)
 pnpm dev                  # Watch mode
 pnpm test                 # Run tests (vitest)
 pnpm typecheck            # Type-check
-pnpm deploy               # Deploy worker to Cloudflare
+pnpm run deploy           # Deploy worker to Cloudflare (needs a current ../../.studio/ui)
 ```
 
 ## Repository Structure

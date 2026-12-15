@@ -32,6 +32,7 @@ export default {
       'test/auth-broker-gate.test.ts',
       'test/payment-broker.test.ts',
       'test/auth-wrap.test.ts',
+      'test/check-ui-checkout.test.ts',
     ],
     globals: true,
   },
