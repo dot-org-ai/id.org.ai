@@ -76,7 +76,7 @@
     "test:node": "vitest run --config vitest.node.config.ts",
     "test:watch": "vitest",
     "test:e2e": "vitest run --config test-e2e/vitest.config.ts",
-    "predeploy": "pnpm build:site && pnpm build:ui && pnpm build:dash",
+    "predeploy": "node scripts/check-ui-checkout.mjs && pnpm build:site && pnpm build:ui && pnpm build:dash",
     "deploy": "cd worker && wrangler deploy",
     "deploy:auth": "cd workers/auth && wrangler deploy",
     "deploy:all": "cd worker && wrangler deploy && cd ../workers/auth && wrangler deploy",
