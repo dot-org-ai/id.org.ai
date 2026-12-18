@@ -1,6 +1,6 @@
 'use client'
 
-import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, queryOptions, useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createIdClient } from './client'
 import { IdAuthContext, IdConfigContext } from './context'
@@ -12,6 +12,7 @@ import {
   storeNonce,
   storeVerifier,
 } from './pkce'
+import { ERROR_REFRESH_MS, MIN_REFRESH_MS, tokenFreshFor } from './token'
 import type { AuthUser, IdProviderProps } from './types'
 
 const DEFAULT_BASE_URL = 'https://id.org.ai'
@@ -53,13 +54,25 @@ export function IdProvider({
       : `${window.location.origin}/callback`
   }, [redirectUri])
 
-  // Access token query — auto-refreshes before expiry
+  // One cache entry for the access token, stale once the token itself is about
+  // to expire. The context value and getAccessToken() both read it.
+  const accessTokenQuery = useMemo(
+    () =>
+      queryOptions({
+        queryKey: ['id.org.ai', 'accessToken'],
+        queryFn: () => client.fetchWidgetToken(),
+        staleTime: (query) => tokenFreshFor(query.state.data, query.state.dataUpdatedAt),
+      }),
+    [client],
+  )
+
   const { data: accessToken = null } = useQuery(
     {
-      queryKey: ['id.org.ai', 'accessToken'],
-      queryFn: () => client.fetchWidgetToken(),
+      ...accessTokenQuery,
       enabled: !!user,
-      staleTime: 4 * 60 * 1000, // 4 minutes (tokens expire in 5)
+      // Never a tight loop: not on a token that arrives nearly expired, nor on a session that ended.
+      refetchInterval: (query) =>
+        query.state.status === 'error' ? ERROR_REFRESH_MS : Math.max(tokenFreshFor(query.state.data, Date.now()), MIN_REFRESH_MS),
     },
     queryClient,
   )
@@ -190,10 +203,9 @@ export function IdProvider({
     [client, queryClient],
   )
 
-  const getAccessToken = useCallback(async () => {
-    if (accessToken) return accessToken
-    return client.fetchWidgetToken()
-  }, [client, accessToken])
+  // Timers stop while a tab is hidden or the machine sleeps, so the rendered
+  // accessToken can be long expired. Check the cache at call time instead.
+  const getAccessToken = useCallback(() => queryClient.fetchQuery(accessTokenQuery), [queryClient, accessTokenQuery])
 
   const contextValue = useMemo(
     () => ({
