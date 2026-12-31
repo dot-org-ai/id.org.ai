@@ -10,12 +10,17 @@ export class AuthRPC extends Base {
     try {
       if (this.env.OAUTH) return await this.env.OAUTH.verifyToken(token)
     } catch { /* fail closed */ }
-    return { valid: false }
+    return { valid: false, error: 'Private issuer unavailable' }
   }
 
   override async authenticate(authorization?: string | null, cookie?: string | null): Promise<AuthResult> {
     if (authorization != null || !cookie || !/^auth=[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+$/.test(cookie))
       return { ok: false, status: 401, error: 'Private session required' }
-    return super.authenticate(null, cookie)
+    const result = await super.authenticate(null, cookie)
+    if (!result.ok && result.error === 'Private issuer unavailable') return { ...result, status: 503 }
+    return result
   }
 }
+
+// No HTTP verification or management endpoints in this build.
+export default { fetch: () => new Response(null, { status: 404 }) }

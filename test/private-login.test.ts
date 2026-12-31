@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { createExecutionContext, env, fetchMock } from 'cloudflare:test'
 import { generateSigningKey, serializeSigningKey } from '../src/sdk/jwt/signing'
 import { privateLogin, type TestLoginApproval } from '../worker/private-login'
@@ -226,5 +226,31 @@ describe('one isolated Test issuer for a registered host', () => {
       op: 'put', key: 'login:other-' + i, value: { until: Date.now() + 60000 },
     })))
     expect((await get(origin + '/login')).status).toBe(403)
+  })
+
+  it('fails closed if an asynchronous registry round trip outlasts the login, return or JWT', async () => {
+    const { approval, login, exchange, signIn } = fixture()
+    approval.validUntil = Date.now() + 1800_000
+    async function delayed(request: Request, at: number, advance: number) {
+      const start = Date.now()
+      let n = 0
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+      try {
+        const service = privateLogin(owner, async () => {
+          if (++n === at) clock.mockReturnValue(start + advance)
+          return approval
+        }, provider)
+        const res = await service.fetch(request)
+        expect(n).toBe(at)
+        return res
+      } finally { clock.mockRestore() }
+    }
+    const first = await login()
+    expect((await delayed(new Request(first.callback), 2, 301000)).status).toBe(403)
+    const { marker, url } = await exchange()
+    expect((await delayed(new Request(url, { headers: { cookie: marker } }), 2, 61000)).status).toBe(403)
+    const cookie = await signIn()
+    const account = new Request(origin + '/api/session', { headers: { cookie } })
+    expect((await delayed(account, 3, 901000)).status).toBe(401)
   })
 })
