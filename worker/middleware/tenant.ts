@@ -74,6 +74,14 @@ export function getDlvpSigningKeyManager(env: Env): SigningKeyManager {
   return cachedDlvpKeyManager
 }
 
+/** Supplied only by the unmounted Test login handler. The canonical issuer
+ * remains the default for every existing production caller. */
+export interface PrivateSessionIssuer {
+  issuer: string
+  keys: SigningKeyManager
+  lifetime: number
+}
+
 /**
  * Verify the id.org.ai sign-in session JWT (the `auth` cookie, or that JWT
  * presented as a bearer) and return its claims; throws when it is not one.
@@ -83,9 +91,9 @@ export function getDlvpSigningKeyManager(env: Env): SigningKeyManager {
  * one for a Person who signs into it) or an access token (`typ: at+jwt`) is
  * never the Person's own credential, though all three share one signing key.
  */
-export async function verifySessionJwt(jwt: string, env: Env): Promise<jose.JWTPayload> {
-  const jwks = await getSigningKeyManager(env).getJWKS()
-  const { payload, protectedHeader } = await jose.jwtVerify(jwt, jose.createLocalJWKSet(jwks as jose.JSONWebKeySet), { issuer: CANONICAL_AUTH_ORIGIN })
+export async function verifySessionJwt(jwt: string, env: Env, isolated?: PrivateSessionIssuer): Promise<jose.JWTPayload> {
+  const jwks = await (isolated ? isolated.keys : getSigningKeyManager(env)).getJWKS()
+  const { payload, protectedHeader } = await jose.jwtVerify(jwt, jose.createLocalJWKSet(jwks as jose.JSONWebKeySet), { issuer: isolated ? isolated.issuer : CANONICAL_AUTH_ORIGIN })
   if (!isIdOrgAiSessionToken(protectedHeader, payload)) throw new Error('Not an id.org.ai session token')
   return payload
 }

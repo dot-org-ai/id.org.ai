@@ -23,7 +23,7 @@
 import * as jose from 'jose'
 import type { Env } from '../types'
 import type { AccessTokenClaims } from '../../src/sdk/jwt/signing'
-import { getStubForIdentity, getSigningKeyManager, verifySessionJwt } from '../middleware/tenant'
+import { getStubForIdentity, getSigningKeyManager, verifySessionJwt, type PrivateSessionIssuer } from '../middleware/tenant'
 import { CANONICAL_AUTH_ORIGIN } from '../../src/sdk/auth'
 import { ID_ORG_AI_SESSION_AUDIENCE, isSessionAudience } from '../../src/sdk/auth/token-class'
 import { parseCookieValue } from './cookies'
@@ -61,12 +61,19 @@ async function sha256Hex(value: string): Promise<string> {
  * stay): the lever to pull when a verifier that still reads any `aud` as an
  * id_token turns up, since it would refuse every new sign-in.
  */
-export async function mintSessionJwt(env: Env, claims: AccessTokenClaims, opts: { sid?: string } = {}): Promise<string> {
+export async function mintSessionJwt(env: Env, claims: AccessTokenClaims, opts: { sid?: string; isolated?: PrivateSessionIssuer } = {}): Promise<string> {
   const sid = opts.sid ?? newSid()
-  const expiresAt = (Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS) * 1000
+  const { isolated } = opts
+  const lifetime = isolated ? isolated.lifetime : SESSION_TTL_SECONDS
+  const expiresAt = (Math.floor(Date.now() / 1000) + lifetime) * 1000
   await getStubForIdentity(env, sessionIdentityId(claims.sub)).putBrowserSession({ identityId: sessionIdentityId(claims.sub), sid, expiresAt })
-  const audience = env.SESSION_JWT_AUDIENCE === 'off' ? undefined : ID_ORG_AI_SESSION_AUDIENCE
-  return getSigningKeyManager(env).sign({ ...claims, sid }, { issuer: CANONICAL_AUTH_ORIGIN, ...(audience ? { audience } : {}), expiresIn: SESSION_TTL_SECONDS })
+  const audience = !isolated && env.SESSION_JWT_AUDIENCE === 'off' ? undefined : ID_ORG_AI_SESSION_AUDIENCE
+  const keys = isolated ? isolated.keys : getSigningKeyManager(env)
+  return keys.sign({ ...claims, sid }, {
+    issuer: isolated ? isolated.issuer : CANONICAL_AUTH_ORIGIN,
+    ...(audience ? { audience } : {}),
+    expiresIn: lifetime,
+  })
 }
 
 /** The payload's `sid`, when it has one. A session JWT minted before sids existed has none. */
@@ -110,9 +117,9 @@ export async function checkSessionState(env: Env, payload: jose.JWTPayload, toke
  * Signature, issuer and expiry, and the session class (security review H2):
  * an id_token or access token placed in the cookie is never a session.
  */
-async function verifySessionClass(env: Env, token: string): Promise<jose.JWTPayload | null> {
+async function verifySessionClass(env: Env, token: string, isolated?: PrivateSessionIssuer): Promise<jose.JWTPayload | null> {
   try {
-    return await verifySessionJwt(token, env)
+    return await verifySessionJwt(token, env, isolated)
   } catch {
     return null
   }
@@ -122,8 +129,8 @@ async function verifySessionClass(env: Env, token: string): Promise<jose.JWTPayl
  * Verify an id.org.ai browser-session JWT (signature, issuer, expiry, session
  * class) and its session record. Null when any check fails.
  */
-export async function verifyLiveSessionJwt(env: Env, token: string): Promise<jose.JWTPayload | null> {
-  const payload = await verifySessionClass(env, token)
+export async function verifyLiveSessionJwt(env: Env, token: string, isolated?: PrivateSessionIssuer): Promise<jose.JWTPayload | null> {
+  const payload = await verifySessionClass(env, token, isolated)
   if (!payload) return null
   return (await checkSessionState(env, payload, token)) ? payload : null
 }
