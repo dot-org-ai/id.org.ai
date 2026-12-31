@@ -22,6 +22,7 @@
  */
 
 import { WorkerEntrypoint } from 'cloudflare:workers'
+import { previewSession } from './preview-session'
 import { Hono } from 'hono'
 import { corsMiddleware, originValidationMiddleware } from './middleware/origin'
 import { requestOriginOf } from '../src/sdk/csrf'
@@ -509,6 +510,14 @@ export class AuthService extends WorkerEntrypoint<Env> {
 
 // AuthRPC alias — events.do and other consumers bind with entrypoint: "AuthRPC"
 export { AuthService as AuthRPC }
+
+// Opt in only for a trusted first-party ingress already entitled to AuthService.
+// No HTTP handler, registration change or new method on existing bindings.
+export class StaffAuthService extends WorkerEntrypoint<Env> {
+  async verifyPreviewSession(request: Request) {
+    return previewSession(request, this.env)
+  }
+}
 
 // ── AuthIdentity (RPC via Service Binding) ───────────────────────────────
 // Stable, narrow token-verification surface for builder.domains and other
