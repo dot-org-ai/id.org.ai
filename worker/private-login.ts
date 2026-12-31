@@ -171,9 +171,9 @@ function login(env: Env, read: () => Approval | null | Promise<Approval | null>,
     try {
       const { session } = await context()
       const user = (await session(token))?.user
-      if (user) return { valid: true, user }
+      if (user) return { valid: true, user } as const
     } catch { /* unavailable issuer or registry */ }
-    return { valid: false }
+    return { valid: false } as const
   }
 
   async function fetch(request: Request) {

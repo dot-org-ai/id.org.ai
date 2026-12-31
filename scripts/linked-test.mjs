@@ -1,9 +1,11 @@
-// Fresh closed Test triplet only. No route list or host configuration.
+// Fresh closed Test services only. No route list or host configuration.
 // TEST_APPROVAL is the private service policy and returns null until enabled.
 import { stage, suffix, worker } from './stage-private.mjs'
 
 const issuer='id-linked-oauth-'+suffix
-await stage([
+const [mode,...extra]=process.argv.slice(5)
+if (extra.length || mode!==undefined && mode!=='--single') throw Error('Unexpected staging mode')
+const services=[
   ['oauth','worker/linked-issuer.ts',['AuthService','IdentitySetup','TestIdentityDO','default'],{
     ...worker,name:issuer,
     services:[{binding:'TEST_APPROVAL',service:'id-linked-authority-'+suffix,entrypoint:'TestApproval'}],
@@ -14,4 +16,5 @@ await stage([
     ...worker,name:'id-linked-auth-'+suffix,
     services:[{binding:'OAUTH',service:issuer,entrypoint:'AuthService'}],
   }],
-])
+]
+await stage(mode==='--single'?services.slice(0,1):services)

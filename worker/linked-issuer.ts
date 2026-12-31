@@ -2,7 +2,7 @@
 // host registry, business tenant or operation grant dependency.
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import { linkedLogin, type LinkedApproval } from './private-login'
-import { linkedURL } from './linked-request'
+import { linkedURL, authenticate, denied } from './linked-request'
 import { localIdentity, ownerName, TestSigningOwner } from './private-signer'
 export { IdentitySetup } from './private-signer'
 
@@ -33,15 +33,30 @@ export class TestIdentityDO extends TestSigningOwner<Bindings> {
   }
 }
 
+async function serve(request: Request, env: Bindings) {
+  if (!linkedURL(request)) return closed()
+  try { return await env.TEST_IDENTITY.getByName(ownerName).handle(request) } catch { return closed() }
+}
+
+async function verify(request: Request, env: Bindings) {
+  if (!linkedURL(request)) return invalid()
+  return env.TEST_IDENTITY.getByName(ownerName).verifyRequest(request)
+}
+
 export class AuthService extends WorkerEntrypoint<Bindings> {
+  fetch(request: Request) { return serve(request, this.env) }
+
   async verifyRequest(request: Request, ...extra: unknown[]) {
-    if (extra.length || !linkedURL(request)) return invalid()
-    return this.env.TEST_IDENTITY.getByName(ownerName).verifyRequest(request)
+    if (extra.length) return invalid()
+    return verify(request, this.env)
   }
 }
-export default {
-  async fetch(request: Request, env: Bindings) {
-    if (!linkedURL(request)) return closed()
-    try { return await env.TEST_IDENTITY.getByName(ownerName).handle(request) } catch { return closed() }
-  },
+// One private service can expose both AUTH (default) and OAUTH (named).
+// Both paths pass the original request through the same live verifier.
+export default class LinkedIssuer extends WorkerEntrypoint<Bindings> {
+  fetch(request: Request) { return serve(request, this.env) }
+  async authenticateRequest(request: Request, ...extra: unknown[]) {
+    if (extra.length) return denied()
+    return authenticate(request, input => verify(input, this.env))
+  }
 }

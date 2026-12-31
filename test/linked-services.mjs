@@ -2,7 +2,7 @@
 // operator configuration or browser. Test drivers are never staged.
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
+import {existsSync,mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {build} from 'esbuild'
@@ -16,10 +16,11 @@ async function source(name,entry) {
     platform:'browser',external:['cloudflare:workers','node:*'],logLevel:'silent'})).outputFiles[0].text
 }
 const oauth=await source('oauth','worker/linked-issuer.ts')
-const auth=await source('auth','workers/auth/linked.ts')
+const singleOnly=stage && !existsSync(join(stage,'auth'))
+const auth=singleOnly?null:await source('auth','workers/auth/linked.ts')
 if (stage) {
   const manifest=name=>JSON.parse(readFileSync(join(stage,name,'wrangler.json'),'utf8'))
-  const oa=manifest('oauth'),a=manifest('auth')
+  const oa=manifest('oauth')
   const base={main:'worker.mjs',compatibility_date:'2025-01-01',compatibility_flags:['nodejs_compat'],
     workers_dev:false,preview_urls:false,no_bundle:true,observability:{enabled:false}}
   assert.match(oa.name,/^id-linked-oauth-[a-f0-9]{12}$/)
@@ -27,7 +28,7 @@ if (stage) {
     services:[{binding:'TEST_APPROVAL',service:oa.name.replace('-oauth-','-authority-'),entrypoint:'TestApproval'}],
     durable_objects:{bindings:[{name:'TEST_IDENTITY',class_name:'TestIdentityDO'}]},
     migrations:[{tag:'private-test-v1',new_sqlite_classes:['TestIdentityDO']}]})
-  assert.deepEqual(a,{...base,name:oa.name.replace('-oauth-','-auth-'),
+  if (!singleOnly) assert.deepEqual(manifest('auth'),{...base,name:oa.name.replace('-oauth-','-auth-'),
     services:[{binding:'OAUTH',service:oa.name,entrypoint:'AuthService'}]})
 }
 
@@ -72,7 +73,7 @@ const gateway=`
       const result=await env.AUTH.authenticateRequest(request)
       return Response.json(result,{status:result.ok?200:result.status})
     }
-    return env.AUTH_HTTP.fetch(request)
+    return env.OAUTH.fetch(request)
   }}
 `
 // A transparent test hop after AuthRPC checks the wire Request, not an
@@ -93,7 +94,8 @@ const common={modules:true,compatibilityDate:'2025-01-01',compatibilityFlags:['n
 const root=mkdtempSync(join(tmpdir(),'linked-login-'))
 const named=(name,entrypoint)=>({name,entrypoint})
 let runtime,app,bindings
-async function start(enabled=true) {
+async function start(enabled=true,mode='single') {
+  const legacy=mode==='legacy',single=mode==='single'
   if (runtime) await runtime.dispose()
   runtime=new Miniflare({host:'127.0.0.1',cf:false,durableObjectsPersist:root,workers:[
     {...common,name:'issuer',script:oauth,durableObjects:{TEST_IDENTITY:{className:'TestIdentityDO',useSQLite:true}},
@@ -101,11 +103,15 @@ async function start(enabled=true) {
       ...(enabled?{bindings:{TEST_WORKOS_CLIENT_ID:'client_test',TEST_WORKOS_API_KEY:'sk_test_offline'},
         outboundService:provider}:{})},
     {...common,name:'registry',script:registry,serviceBindings:{CONTROL:()=>Response.json(current)}},
-    {...common,name:'auth',script:auth,serviceBindings:{OAUTH:named('trace','Trace')}},
-    {...common,name:'trace',script:trace,serviceBindings:{ISSUER:named('issuer','AuthService')}},
-    {...common,name:'gateway',script:gateway,serviceBindings:{AUTH:named('auth','AuthRPC'),AUTH_HTTP:'issuer'}},
+    ...(single?[]:[
+      {...common,name:'auth',script:auth,serviceBindings:{OAUTH:named('trace','Trace')}},
+      {...common,name:'trace',script:trace,serviceBindings:{ISSUER:named('issuer','AuthService')}},
+    ]),
+    {...common,name:'gateway',script:legacy?gateway.replace('env.OAUTH.fetch','env.AUTH_HTTP.fetch'):gateway,
+      serviceBindings:legacy?{AUTH:named('auth','AuthRPC'),AUTH_HTTP:'issuer'}:
+        {AUTH:single?'issuer':'auth',OAUTH:named('issuer','AuthService')}},
     {...common,name:'edge',script:edge,serviceBindings:{GATEWAY:'gateway',SETUP:named('issuer','IdentitySetup'),
-      AUTH:named('auth','AuthRPC'),OAUTH:named('issuer','AuthService')}},
+      AUTH:single?'issuer':named('auth','AuthRPC'),OAUTH:named('issuer','AuthService')}},
   ]})
   app=await runtime.getWorker('edge')
   bindings=await runtime.getBindings('edge')
@@ -194,7 +200,13 @@ try {
   await visit(first+'/account',200,a)
   const out=await visit(first+'/logout',200,a,{origin:first},'POST')
   assert.ok(out.headers.get('set-cookie')?.startsWith('__Host-auth=;'))
-  await start()
+  if (!singleOnly) {
+    await start(true,'split')
+    assert.equal((await (await runtime.getWorker('auth')).fetch(first+'/account')).status,404)
+    await visit(second+'/account',200,b)
+  }
+  // Reopen with named AUTH and default HTTP issuer bindings too.
+  await start(true,singleOnly?'single':'legacy')
   await visit(first+'/account',401,a)
   await visit(second+'/account',200,b)
   const pending=await exchange(second)

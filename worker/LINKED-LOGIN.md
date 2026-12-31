@@ -4,11 +4,14 @@ Only a trusted ingress Worker may hold the [linked verifier](../workers/auth/lin
 
 | Caller | Binding | Target |
 | --- | --- | --- |
-| Ingress | `AUTH` | Verifier `AuthRPC.authenticateRequest(request)` |
-| Ingress | `AUTH_HTTP` | Issuer default `fetch(request)` |
-| Verifier | `OAUTH` | Issuer `AuthService.verifyRequest(request)` |
+| Ingress | `AUTH` | Issuer default `authenticateRequest(request)` |
+| Ingress | `OAUTH` | Same issuer's named `AuthService.fetch(request)` |
 | Issuer | `TEST_APPROVAL` | Private `TestApproval.current()` |
 | Issuer | `TEST_IDENTITY` | Own isolated SQLite `TestIdentityDO` |
+
+Bind both names to one reviewed Test service. The caller uses `AUTH.authenticateRequest(request)` on protected requests and `OAUTH.fetch(request)` on the narrow browser routes. Both use the same issuer and live session owner. An existing binding name does not demonstrate that its deployed version supports this API. Inspect versions and consumers before any change.
+
+A split deployment can instead bind `AUTH` to the separate verifier's default or named `AuthRPC`. That verifier calls the issuer's named `OAUTH.verifyRequest(request)`. An older Test caller may use the issuer default HTTP binding `AUTH_HTTP.fetch(request)` for the same browser routes. None of these entrypoints accepts an unbound token.
 
 ## Trust boundary
 
@@ -28,10 +31,10 @@ Use a new random UUID `generation` for each service approval. The policy owner m
 
 ## Disconnected check and staging
 
-Use Node 22 and frozen dependencies from a clean checkout. The staging command generates only the two closed private services. It requires a separately supplied private service policy. The test intercepts the provider, simulates Cloudflare edge metadata and uses the same bindings for multiple unrelated hosts and deep subdomains. It makes no assertion about live DNS, ownership or provider configuration.
+Use Node 22 and frozen dependencies from a clean checkout. The staging command with `--single` generates only the private linked issuer. Omit that flag to stage the additional verifier. It requires a separately supplied private service policy. The test intercepts the provider, simulates Cloudflare edge metadata and uses the same bindings for multiple unrelated hosts and deep subdomains. It makes no assertion about live DNS, ownership or provider configuration.
 
 ```sh
-node scripts/linked-test.mjs "$REVIEWED_SHA" "$FRESH_SUFFIX_12_HEX" "$NEW_ABSOLUTE_DIRECTORY"
+node scripts/linked-test.mjs "$REVIEWED_SHA" "$FRESH_SUFFIX_12_HEX" "$NEW_ABSOLUTE_DIRECTORY" --single
 "$HOME/.local/bin/wrangler-lock" -- node test/linked-services.mjs "$NEW_ABSOLUTE_DIRECTORY"
 ```
 
