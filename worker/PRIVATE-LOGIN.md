@@ -59,3 +59,30 @@ For an authorized remote rehearsal, stage the issuer first, then the verifier. I
 - The verifier's `authenticate(null, 'auth=test.test.test')` returns 401 with `Invalid token` after issuer denial. A missing or failed OAUTH RPC returns 503 with `Private issuer unavailable`. An exception or an absent development proxy is a transport failure.
 
 Stop the client and verify the versions, current consumers and absence of new bindings before retiring those two temporary Workers, verifier first. A closed pair cannot accept a login. Provision a separate full Test pair only after the prerequisites above, and verify the single-use return, wrong browser, changed assignment, expired authority, exact organization and confirmed sign-out on that pair. Keep activation and operator approval separate from the transport result.
+
+## Persistent private Test installation
+
+[Persistent staging](../scripts/persistent-test.mjs) is a separate build. It gives the private verifier an issuer with one fresh SQLite namespace. It does not add user accounts, WorkOS credentials, domains, routes or a way to issue grants. The [persistent issuer](private-persistent.ts) keeps all identity storage methods inside the object. The exported `TestIdentityDO` is the only Durable Object class. It refuses any other object name. Its HTTP handler always denies access.
+
+| Generated Worker | Private binding | Destination |
+| --- | --- | --- |
+| `id-persistent-auth-<suffix>` | `OAUTH` | `id-persistent-oauth-<suffix>` · `AuthService` |
+| `id-persistent-oauth-<suffix>` | `TEST_APPROVAL` | `id-persistent-authority-<suffix>` · `TestApproval` |
+| `id-persistent-oauth-<suffix>` | `TEST_IDENTITY` | Own `TestIdentityDO` · new SQLite migration `private-test-v1` |
+
+Use a new 12-character lowercase hex suffix after verifying the names and consumers in the selected Test account. Run from a clean reviewed checkout with the frozen dependencies. The staging directory must not exist.
+
+```sh
+node scripts/persistent-test.mjs "$REVIEWED_SHA" "$SUFFIX_12_HEX" "$NEW_ABSOLUTE_DIRECTORY"
+"$HOME/.local/bin/wrangler-lock" -- node test/persistent-identity.mjs "$NEW_ABSOLUTE_DIRECTORY"
+```
+
+Check each staged file and the immutable deployment versions. Deploy the independently reviewed authority first, then the issuer, then the verifier. Disable workers.dev, preview URLs and observability. Require no routes, domains, other services or inherited environment bindings. The authority's `current()` returns null until the operator approves the single assignment. Its eventual response is the [TestLoginApproval](private-login.ts) for the current host, binding, organization, Test registration and deadline. The application continues to require its independent operation grants.
+
+### Initialize and recover
+
+1. Bind the private operator only to the issuer's named `IdentitySetup` entrypoint. Both operations take zero arguments. Before initialization, `status()` returns `{bootstrapped:false,ready:false,fingerprint:null}`. If it already reports a fingerprint, compare the deployment and the original operator receipt. Never assume a fresh namespace.
+2. Call `initialize()` once. The object generates the signing key locally. The key and the SHA-256 thumbprint of its public JWK are committed together only if both records are absent. Expect `bootstrapped` and `ready` true with a 64-character lowercase hex fingerprint. These fields attest only to signer readiness. The key material never crosses the binding. Concurrent or repeated calls return the existing status.
+3. After loss of a response, reconnect and call `status()` before any other action. Check the exact deployment and the same fingerprint across independent reads. A missing half of the record, mismatch or failed key-pair check refuses setup. Stop on drift, isolate the namespace and reconcile it against the owner receipt. No reset, import or rotation method exists.
+4. Verify the closed paths described above. Remove the temporary operator binding after verification. Retain the private services and namespace for the next authorized check. To disable access, withdraw approval and deny ingress. Do not delete state, recreate the namespace or copy production keys. A later deployment must retain the original SQLite class and migration history.
+5. Open sign-in only after the registration, private gateway and live authority prerequisites above are satisfied. The local check tests a real session and sign-out across cold restarts with synthetic Test bindings and an intercepted WorkOS response. It cannot establish a live provider registration.
