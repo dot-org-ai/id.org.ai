@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { TestProject } from 'vitest/node'
+import { redact, redactOutput } from './redact'
 
 declare module 'vitest' {
   export interface ProvidedContext {
@@ -38,7 +39,12 @@ function sweep(base: string): void {
     if (alive(Number(readFileSync(join(dir, OWNER), 'utf8')))) continue
     for (const line of execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).split('\n')) {
       const [, pid, command] = line.match(/^\s*(\d+)\s+(.*)$/) ?? []
-      if (command?.startsWith(`${join(dir, 'workerd')} `)) process.kill(Number(pid), 'SIGKILL')
+      if (!command?.startsWith(`${join(dir, 'workerd')} `)) continue
+      try {
+        process.kill(Number(pid), 'SIGKILL')
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err // it has exited since
+      }
     }
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
@@ -56,6 +62,7 @@ function freePort(): Promise<number> {
 }
 
 export default async function setup(project: TestProject) {
+  redactOutput(process.stdout, process.stderr)
   // realpath: macOS's /var is a link, and the CLI guard compares real paths.
   const base = realpathSync(tmpdir())
   sweep(base)
@@ -92,7 +99,7 @@ export default async function setup(project: TestProject) {
   if (ready !== true) {
     await teardown()
     rmSync(tmp, { recursive: true, force: true })
-    throw new Error(`the local issuer ${ready}:\n${log}`)
+    throw new Error(`the local issuer ${ready}:\n${redact(log)}`)
   }
   project.provide('issuer', `http://localhost:${port}`)
   project.provide('workos', `http://127.0.0.1:${stubPort}`)

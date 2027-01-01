@@ -371,4 +371,5 @@ const server = createServer(async (req, res) => {
   send(res, 404, { message: `workos-stub: no route for ${req.method} ${url.pathname}` })
 })
 
+server.keepAliveTimeout = 0 // never close a connection the worker may be about to use again
 server.listen(PORT, HOST, () => console.log(`[workos-stub] listening on http://${HOST}:${PORT}`))

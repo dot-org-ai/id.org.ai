@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { inject } from 'vitest'
 import type { Browser } from './browser'
 import type { Tokens } from './issuer'
+import { redact } from './redact'
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url))
 const bin = (pkg: string, file: string) => here(`../node_modules/${pkg}/${file}`)
@@ -28,11 +29,10 @@ export interface Call {
   method: string
   path: string
   body: Record<string, string>
-  status: number
+  /** What the server answered, or `error`: why the request got no answer. */
+  status?: number
+  error?: string
 }
-
-/** Output fit for a CI log: no tokens, codes or keys, not even local ones. */
-const redact = (text: string) => text.replace(/\b(at|rt|ses|dc|sk|hly_sk|oai)_[\w-]+/g, '$1_[redacted]').replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]*/g, '[redacted JWT]').replace(/\b[A-Z0-9]{4}-[A-Z0-9]{4}\b/g, '[redacted code]')
 
 export interface RunOptions {
   /** The exit code this command should have. Any other fails the test, with the CLI's output. */
@@ -80,7 +80,7 @@ export class Machine {
       child.once('close', (...how) => resolve(how))
     })
     clearTimeout(late)
-    if (code !== expected) throw new Error(`${cli} ${args.join(' ')} exited with ${code ?? signal}, not ${expected}:\n${redact(text())}\nIts requests: ${this.calls().map((c) => `${c.method} ${c.path} ${c.status}`).join(', ') || 'none'}`)
+    if (code !== expected) throw new Error(`${cli} ${args.join(' ')} exited with ${code ?? signal}, not ${expected}:\n${redact(text())}\nIts requests: ${this.calls().map((c) => `${c.method} ${c.path} ${c.status ?? c.error}`).join(', ') || 'none'}`)
     return { code, output: text() }
   }
 

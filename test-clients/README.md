@@ -32,6 +32,12 @@ Not covered: programs that are not Node (such as `curl`), UDP including DNS look
 clean environment. The commands tested here start no program but the browser, which is a shim that does nothing. The test
 files themselves are not fenced in.
 
+## Known differences from production
+
+- The harness reads each request's body before the worker answers. A worker that refuses a POST without reading its body can
+  have the connection closed by the local runtime, so these tests cannot see that.
+- Every request uses a connection of its own, and `localhost` means `127.0.0.1` only. Reused connections are not tested.
+
 ## Cleaning up
 
 The servers run in one process that stops them and removes the temp folder when the test run ends, including on Ctrl-C,
