@@ -7,7 +7,7 @@
     "test": "vitest run",
     "test:cli": "vitest run cli.test.ts cli-shared-token.test.ts",
     "test:mcp": "vitest run mcp.test.ts",
-    "test:server": "vitest run refresh.test.ts web.test.ts keys-orgs.test.ts"
+    "test:server": "vitest run refresh.test.ts web.test.ts keys-orgs.test.ts service-bindings.test.ts"
   },
   "devDependencies": {
     "@auth/core": "0.41.3",

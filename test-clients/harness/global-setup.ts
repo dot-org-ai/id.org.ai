@@ -14,6 +14,7 @@ declare module 'vitest' {
   export interface ProvidedContext {
     issuer: string
     workos: string
+    consumer: string
     tmp: string
   }
 }
@@ -63,9 +64,9 @@ export default async function setup(project: TestProject) {
   writeFileSync(join(tmp, OWNER), String(process.pid))
   const home = join(tmp, 'issuer-home')
   mkdirSync(home)
-  const [stubPort, port] = [await freePort(), await freePort()]
+  const [stubPort, port, consumerPort] = [await freePort(), await freePort(), await freePort()]
 
-  const servers = spawn(process.execPath, [fileURLToPath(new URL('./servers.mjs', import.meta.url)), JSON.stringify({ tmp, port, stubPort })], {
+  const servers = spawn(process.execPath, [fileURLToPath(new URL('./servers.mjs', import.meta.url)), JSON.stringify({ tmp, port, stubPort, consumerPort })], {
     // Nothing is inherited but PATH: no CLOUDFLARE_*, no WORKOS_*, no real HOME.
     env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), TMPDIR: tmp, CI: '1', NO_COLOR: '1' },
     // Its own group: Ctrl-C reaches the test run, and the servers stop after it.
@@ -96,6 +97,7 @@ export default async function setup(project: TestProject) {
   }
   project.provide('issuer', `http://localhost:${port}`)
   project.provide('workos', `http://127.0.0.1:${stubPort}`)
+  project.provide('consumer', `http://localhost:${consumerPort}`)
   project.provide('tmp', tmp)
   return teardown
 }

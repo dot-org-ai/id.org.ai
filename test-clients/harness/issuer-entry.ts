@@ -1,12 +1,14 @@
 /**
  * The product's worker, unmodified, plus what a client test cannot do from
- * outside: let an hour pass for one token, make one stored record unreadable,
+ * outside: let an hour pass for one token, or a week for a browser session, make one stored record unreadable,
  * run without WorkOS, and hold an admin key (which no HTTP route hands out;
  * Workers in the account mint it over RPC).
  *
  * Only harness/servers.mjs uses this entry point.
  */
 import './outbound'
+import { decodeJwt } from 'jose'
+import { getSigningKeyManager } from '../../worker/middleware/tenant'
 import worker, { IdentityDO as ProductIdentityDO } from '../../worker/index'
 
 export * from '../../worker/index'
@@ -55,6 +57,12 @@ async function expireToken(request: Request, env: TestEnv): Promise<Response> {
   return new Response('ok')
 }
 
+/** The same browser session, signed as if its time were up. */
+async function expiredSession(request: Request, env: TestEnv): Promise<Response> {
+  const { iss, aud, iat: _iat, exp: _exp, ...claims } = decodeJwt(((await request.json()) as { jwt: string }).jwt)
+  return new Response(await getSigningKeyManager(env as never).sign(claims as never, { issuer: iss!, audience: aud as string, expiresIn: -60 }))
+}
+
 /** Make one of the records userinfo needs for an access token unreadable. */
 async function breakStorage(request: Request, env: TestEnv): Promise<Response> {
   const { token, record } = (await request.json()) as { token: string; record: 'token' | 'revocation' | 'person' }
@@ -81,6 +89,7 @@ export default {
     // client's next request can land on it.
     if (request.body) request = new Request(request, { body: await request.arrayBuffer() })
     if (new URL(request.url).pathname === '/__test/expire') return expireToken(request, env)
+    if (new URL(request.url).pathname === '/__test/expired-session') return expiredSession(request, env)
     if (new URL(request.url).pathname === '/__test/break-storage') return breakStorage(request, env)
     if (new URL(request.url).pathname === '/__test/admin-key') return adminKey(request, env)
     // A deployment without WorkOS issues its own hly_sk_ keys.

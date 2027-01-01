@@ -11,6 +11,7 @@ Nothing here needs a secret, and every CLI runs with a temporary `HOME`.
 | `refresh.test.ts` | a server refreshing `auto_dev_cli` tokens unattended |
 | `web.test.ts` | Auth.js signing in as `auto_dev_web` |
 | `keys-orgs.test.ts` | API keys and organization switching over HTTP |
+| `service-bindings.test.ts` | another Worker bound to this one, over RPC and as a proxy |
 
 ```bash
 pnpm install                                         # in the repo root, once
