@@ -76,6 +76,10 @@ async function adminKey(request: Request, env: TestEnv): Promise<Response> {
 export default {
   ...worker,
   async fetch(request: Request, env: TestEnv, ctx: ExecutionContext): Promise<Response> {
+    // Read the whole request first, as Cloudflare's edge does. Left unread (a
+    // refusal needs no body), it makes workerd close the connection, and a
+    // client's next request can land on it.
+    if (request.body) request = new Request(request, { body: await request.arrayBuffer() })
     if (new URL(request.url).pathname === '/__test/expire') return expireToken(request, env)
     if (new URL(request.url).pathname === '/__test/break-storage') return breakStorage(request, env)
     if (new URL(request.url).pathname === '/__test/admin-key') return adminKey(request, env)
