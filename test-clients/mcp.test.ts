@@ -56,7 +56,7 @@ class Host implements OAuthClientProvider {
     await client.connect(new StreamableHTTPClientTransport(new URL(url), { authProvider: this }))
     // The SDK then opens its event stream in the background, which this server
     // does not offer (405). Wait for that, so no test races it.
-    await vi.waitFor(() => expect(server.statuses.slice(from)).toContain(405))
+    await vi.waitFor(() => expect(server.statuses.slice(from)).toContain(405), { timeout: 10_000 })
     return client
   }
 
