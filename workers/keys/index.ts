@@ -1,6 +1,7 @@
 /**
- * Test identity issuer. Platform Workers bind to the `IdentityKeys` entrypoint;
- * the public address serves only the GitHub claim. Contract: ./README.md
+ * Test identity issuer. Three entrypoints, so that a service binding limits what
+ * its holder can do. The public address serves only the GitHub claim.
+ * Contract: ./README.md
  */
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import { isGitBranchName, isGitHubRepoName } from '../../src/sdk/claim/policy'
@@ -27,7 +28,15 @@ export type * from './types'
 const invalid = { ok: false, reason: 'request_invalid' } as const
 const unknown = { ok: false, reason: 'unknown' } as const
 
-/** No method catches a storage failure: if an object cannot answer, the call throws. */
+// Callers can reach every method of an entrypoint, inherited ones too. So shared
+// code is in functions, and each class has only the methods its caller may use.
+const gate = (env: Env) => env.GATE.getByName('gate')
+const identity = (env: Env, id: string) => env.IDENTITIES.getByName(id)
+
+/**
+ * For the platform: what an agent can do with its own key or request id.
+ * No method catches a storage failure: if an object cannot answer, the call throws.
+ */
 export class IdentityKeys extends WorkerEntrypoint<Env> {
   async register(input: RegisterInput): Promise<RegisterResult> {
     const env = envName(this.env)
@@ -37,7 +46,7 @@ export class IdentityKeys extends WorkerEntrypoint<Env> {
     if (network !== undefined && !isText(network)) return invalid
 
     const requestHash = await sha256(requestId)
-    const place = await this.#gate().reserve({ newId: randomHex(16), requestHash, startup, claimWithinSeconds, ip, network })
+    const place = await gate(this.env).reserve({ newId: randomHex(16), requestHash, startup, claimWithinSeconds, ip, network })
     if (!place.ok) return place
 
     const { id, at } = place
@@ -45,16 +54,16 @@ export class IdentityKeys extends WorkerEntrypoint<Env> {
     const key = mint('ida', env, id)
     const claimToken = mint('clm', env, id)
     const [keyHash, claimHash] = await Promise.all([sha256(key), sha256(claimToken)])
-    const made = await this.#identity(id).enrol({ id, startup, at, claimWithinSeconds, keyId, keyHash, claimHash })
+    const made = await identity(this.env, id).enrol({ id, startup, at, claimWithinSeconds, keyId, keyHash, claimHash })
     if (!made.ok) return made
-    await this.#gate().confirm(id, made.claimBy)
+    await gate(this.env).confirm(id, made.claimBy)
     return { ok: true, id, keyId, key, expiresAt: made.expiresAt, claimToken, claimUrl: `${this.env.ISSUER}/api/claim` }
   }
 
   async verify(input: { key: string; startup: string }): Promise<VerifyResult> {
     const id = identityIn('ida', envName(this.env), input?.key)
     if (!id) return { valid: false, reason: 'unknown' }
-    return this.#identity(id).verify(await sha256(input.key), input.startup)
+    return identity(this.env, id).verify(await sha256(input.key), input.startup)
   }
 
   /** Another key for the holder of a valid one, for the same identity and startup. The first keeps working. */
@@ -64,18 +73,8 @@ export class IdentityKeys extends WorkerEntrypoint<Env> {
     if (!id) return unknown
     const keyId = randomHex(8)
     const key = mint('ida', env, id)
-    const made = await this.#identity(id).issue(await sha256(input.key), input.startup, keyId, await sha256(key))
+    const made = await identity(this.env, id).issue(await sha256(input.key), input.startup, keyId, await sha256(key))
     return made.ok ? { ...made, id, keyId, key } : made
-  }
-
-  /** Operator call: an identity id is enough. Never pass on an agent's request without checking its key. */
-  async revoke(input: { identityId: string; keyId: string }): Promise<ChangeResult> {
-    return isIdentityId(input?.identityId) ? this.#identity(input.identityId).revoke(input.keyId) : unknown
-  }
-
-  /** Operator call, like `revoke`. */
-  async freeze(input: { identityId: string }): Promise<ChangeResult> {
-    return isIdentityId(input?.identityId) ? this.#identity(input.identityId).freeze() : unknown
   }
 
   async bindClaim(input: KeyProof & { repo: string; defaultBranch?: string }): Promise<BindResult> {
@@ -83,9 +82,12 @@ export class IdentityKeys extends WorkerEntrypoint<Env> {
     const id = identityIn('ida', envName(this.env), key)
     if (!id) return unknown
     if (!isGitHubRepoName(repo) || (defaultBranch !== undefined && !isGitBranchName(defaultBranch))) return invalid
-    return this.#identity(id).bind(await sha256(key), startup, repo, defaultBranch)
+    return identity(this.env, id).bind(await sha256(key), startup, repo, defaultBranch)
   }
+}
 
+/** For the payment service only. */
+export class IdentityPurchases extends WorkerEntrypoint<Env> {
   async applyPurchase(event: PurchaseEvent): Promise<PurchaseResult> {
     if (event?.env !== envName(this.env)) return { ok: false, reason: 'wrong_env' }
     const { eventId, env, startup, identityId, purchaseId, offer, revision, purchasedAt, expiresAt } = event
@@ -97,23 +99,26 @@ export class IdentityKeys extends WorkerEntrypoint<Env> {
     // The event id has its own object, so reuse is caught even for another identity.
     const contents = await sha256(JSON.stringify([env, startup, identityId, purchaseId, offer, revision, purchasedAt, expiresAt]))
     if ((await this.env.FIRST.getByName(`event:${eventId}`).value(contents)) !== contents) return { ok: false, reason: 'event_conflict' }
-    const result = await this.#identity(identityId).purchase(startup, expiresAt)
-    if (result.ok) await this.#gate().release(identityId)
+    const result = await identity(this.env, identityId).purchase(startup, expiresAt)
+    if (result.ok) await gate(this.env).release(identityId)
     return result
+  }
+}
+
+/** For the operator only. An identity id is enough here, so never pass on a request from outside. */
+export class IdentityOperator extends WorkerEntrypoint<Env> {
+  async revoke(input: { identityId: string; keyId: string }): Promise<ChangeResult> {
+    return isIdentityId(input?.identityId) ? identity(this.env, input.identityId).revoke(input.keyId) : unknown
+  }
+
+  async freeze(input: { identityId: string }): Promise<ChangeResult> {
+    return isIdentityId(input?.identityId) ? identity(this.env, input.identityId).freeze() : unknown
   }
 
   async setRegistrationStop(input: { startup?: string; stopped: boolean }): Promise<StopResult> {
     if (typeof input?.stopped !== 'boolean' || (input.startup !== undefined && !isStartup(input.startup))) return invalid
-    await this.#gate().setStop(input.startup, input.stopped)
+    await gate(this.env).setStop(input.startup, input.stopped)
     return { ok: true }
-  }
-
-  #gate() {
-    return this.env.GATE.getByName('gate')
-  }
-
-  #identity(id: string) {
-    return this.env.IDENTITIES.getByName(id)
   }
 }
 

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { listDurableObjectIds, runInDurableObject } from 'cloudflare:test'
 import { ipBucket, sha256 } from '../codec'
-import { clock, claim, DAY, entrypoint, env, failing, freshIp, HOUR, input, keys, MINUTE, OTHER, purchase, register, requestId, SECOND, STARTUP } from './helpers'
+import { clock, claim, DAY, entrypoint, env, failing, freshIp, HOUR, input, keys, MINUTE, operator, OTHER, purchase, purchases, register, requestId, SECOND, STARTUP } from './helpers'
 
 beforeEach(() => void clock.start())
 afterEach(() => void clock.stop())
@@ -102,12 +102,12 @@ describe('the same request id again', () => {
 
   it.each<[string, (r: Awaited<ReturnType<typeof register>>) => Promise<unknown>]>([
     ['its key was verified', (r) => keys.verify({ key: r.key, startup: STARTUP })],
-    ['it has a purchase', (r) => keys.applyPurchase(purchase(r.id))],
+    ['it has a purchase', (r) => purchases.applyPurchase(purchase(r.id))],
     ['its claim is pending', (r) => claim(r.claimToken, { branch: 'feature' })],
     ['it is claimed', (r) => claim(r.claimToken)],
     ['its claim is bound', (r) => keys.bindClaim({ key: r.key, startup: STARTUP, repo: 'alice/app' })],
-    ['its key was revoked', (r) => keys.revoke({ identityId: r.id, keyId: r.keyId })],
-    ['it is frozen', (r) => keys.freeze({ identityId: r.id })],
+    ['its key was revoked', (r) => operator.revoke({ identityId: r.id, keyId: r.keyId })],
+    ['it is frozen', (r) => operator.freeze({ identityId: r.id })],
     ['it has a further key', (r) => keys.issueKey({ key: r.key, startup: STARTUP })],
   ])('is refused once %s', async (_, use) => {
     const call = input()
@@ -244,7 +244,7 @@ describe('limits', () => {
     await claim(all[0].claimToken)
     await register()
     expect(await keys.register(input())).toMatchObject(full)
-    await keys.applyPurchase(purchase(all[1].id))
+    await purchases.applyPurchase(purchase(all[1].id))
     await register()
     expect(await keys.register(input())).toMatchObject(full)
     clock.forward(30 * DAY)
@@ -276,23 +276,23 @@ describe('the operator stop', () => {
   it('stops one startup, or all, and nothing that is already registered', async () => {
     const call = input()
     const r = await register(call)
-    expect(await keys.setRegistrationStop({ startup: STARTUP, stopped: true })).toEqual({ ok: true })
+    expect(await operator.setRegistrationStop({ startup: STARTUP, stopped: true })).toEqual({ ok: true })
     expect(await keys.register(input())).toEqual({ ok: false, reason: 'stopped' })
     expect(await keys.register(call)).toEqual({ ok: false, reason: 'stopped' })
     await register({ startup: OTHER })
-    await keys.setRegistrationStop({ stopped: true })
+    await operator.setRegistrationStop({ stopped: true })
     expect(await keys.register(input({ startup: OTHER }))).toEqual({ ok: false, reason: 'stopped' })
     expect(await live(r.key)).toBe(true)
-    await keys.setRegistrationStop({ stopped: false })
+    await operator.setRegistrationStop({ stopped: false })
     await register({ startup: OTHER })
     expect(await keys.register(input())).toEqual({ ok: false, reason: 'stopped' })
-    await keys.setRegistrationStop({ startup: STARTUP, stopped: false })
+    await operator.setRegistrationStop({ startup: STARTUP, stopped: false })
     await register()
   })
 
   it('refuses an unclear order', async () => {
-    expect(await keys.setRegistrationStop({ stopped: 'no' as never })).toEqual({ ok: false, reason: 'request_invalid' })
-    expect(await keys.setRegistrationStop({ startup: 'lei', stopped: true })).toEqual({ ok: false, reason: 'request_invalid' })
+    expect(await operator.setRegistrationStop({ stopped: 'no' as never })).toEqual({ ok: false, reason: 'request_invalid' })
+    expect(await operator.setRegistrationStop({ startup: 'lei', stopped: true })).toEqual({ ok: false, reason: 'request_invalid' })
     await register()
   })
 })

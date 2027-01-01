@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { fetchMock, SELF } from 'cloudflare:test'
-import { ALICE, APP, claim, claimRequest, clock, DAY, entrypoint, env, FORK, githubToken, HOUR, ISSUER, jwks, keys, MALLORY, OTHER, purchase, register, STARTUP, type Push } from './helpers'
+import { ALICE, APP, check, claim, claimRequest, clock, DAY, entrypoint, env, FORK, githubToken, HOUR, ISSUER, jwks, keys, MALLORY, OTHER, purchase, purchases, operator, register, STARTUP, type Push } from './helpers'
 
 beforeEach(() => void clock.start())
 afterEach(() => void clock.stop())
 
-const check = (key: string, startup = STARTUP) => keys.verify({ key, startup })
 
 describe('a claim', () => {
   it('keeps the id and the key, adds the owner and removes the expiry', async () => {
@@ -86,7 +85,7 @@ describe('a claim', () => {
     expect(await bind(r.key, OTHER)).toEqual({ ok: false, reason: 'wrong_startup' })
     expect(await bind(r.key)).toEqual({ ok: true })
     expect((await claim(r.claimToken, { claims: { ...FORK, ...MALLORY } })).status).toBe(403)
-    await keys.revoke({ identityId: revoked.id, keyId: revoked.keyId })
+    await operator.revoke({ identityId: revoked.id, keyId: revoked.keyId })
     expect(await bind(revoked.key)).toEqual({ ok: false, reason: 'revoked' })
     clock.forward(30 * DAY)
     expect(await bind(r.key)).toEqual({ ok: false, reason: 'expired' })
@@ -141,7 +140,7 @@ describe('a claim', () => {
 
   it('bought for 365 days and claimed on day 200: same id, same key, level account', async () => {
     const r = await register({ claimWithinSeconds: 86400 })
-    await keys.applyPurchase(purchase(r.id))
+    await purchases.applyPurchase(purchase(r.id))
     clock.forward(200 * DAY)
     expect(await check(r.key)).toMatchObject({ valid: true, id: r.id, level: 'key' })
     expect(await claim(r.claimToken)).toEqual({ status: 200, body: { ok: true, status: 'claimed', id: r.id } })
@@ -152,8 +151,8 @@ describe('a claim', () => {
   it('is possible until the last purchase ends, and no longer', async () => {
     const [r, late] = [await register(), await register()]
     for (const x of [r, late]) {
-      await keys.applyPurchase(purchase(x.id))
-      await keys.applyPurchase(purchase(x.id, { expiresAt: Date.now() + 40 * DAY }))
+      await purchases.applyPurchase(purchase(x.id))
+      await purchases.applyPurchase(purchase(x.id, { expiresAt: Date.now() + 40 * DAY }))
     }
     clock.forward(365 * DAY - 1000)
     expect((await claim(r.claimToken)).status).toBe(200)
@@ -163,7 +162,7 @@ describe('a claim', () => {
 
   it('a purchase that ends within the 30 days does not shorten them', async () => {
     const r = await register({ claimWithinSeconds: 60 })
-    await keys.applyPurchase(purchase(r.id, { expiresAt: Date.now() + 5 * DAY }))
+    await purchases.applyPurchase(purchase(r.id, { expiresAt: Date.now() + 5 * DAY }))
     clock.forward(20 * DAY)
     expect(await check(r.key)).toEqual({ valid: false, reason: 'claim_required' })
     expect((await claim(r.claimToken)).status).toBe(200)
@@ -173,7 +172,7 @@ describe('a claim', () => {
     const r = await register()
     await claim(r.claimToken)
     const before = await check(r.key)
-    expect(await keys.applyPurchase(purchase(r.id))).toMatchObject({ ok: true })
+    expect(await purchases.applyPurchase(purchase(r.id))).toMatchObject({ ok: true })
     expect(await check(r.key)).toEqual(before)
   })
 })

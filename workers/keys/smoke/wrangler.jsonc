@@ -1,11 +1,15 @@
 {
   "$schema": "../../../node_modules/wrangler/config-schema.json",
   // Runs on your machine with `wrangler dev` and calls the hosted Test issuer
-  // through a remote service binding. Never deployed. See ../README.md.
+  // through remote service bindings. Never deployed. See ../README.md.
   "name": "test-identity-keys-smoke",
   "account_id": "b6641681fe423910342b9ffa1364c76d",
   "main": "index.ts",
   "compatibility_date": "2026-01-25",
   "workers_dev": false,
-  "services": [{ "binding": "KEYS", "service": "test-identity-keys", "entrypoint": "IdentityKeys", "remote": true }]
+  "services": [
+    { "binding": "KEYS", "service": "test-identity-keys", "entrypoint": "IdentityKeys", "remote": true },
+    { "binding": "PURCHASES", "service": "test-identity-keys", "entrypoint": "IdentityPurchases", "remote": true },
+    { "binding": "OPERATOR", "service": "test-identity-keys", "entrypoint": "IdentityOperator", "remote": true }
+  ]
 }

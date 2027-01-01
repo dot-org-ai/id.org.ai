@@ -2,12 +2,14 @@ import { createExecutionContext, env as testEnv } from 'cloudflare:test'
 import { vi } from 'vitest'
 import * as jose from 'jose'
 import { handleClaim } from '../claim'
-import { IdentityKeys } from '../index'
+import { IdentityKeys, type IdentityOperator, type IdentityPurchases } from '../index'
 import type { Env, PurchaseEvent, RegisterInput, RegisterResult } from '../types'
 
-export const env = testEnv as unknown as Env & { KEYS: Service<IdentityKeys> }
-/** The issuer as a platform Worker sees it: RPC over a service binding. */
+export const env = testEnv as unknown as Env & { KEYS: Service<IdentityKeys>; PURCHASES: Service<IdentityPurchases>; OPERATOR: Service<IdentityOperator> }
+/** The issuer as each caller sees it: RPC over a service binding to one entrypoint. */
 export const keys = env.KEYS
+export const purchases = env.PURCHASES
+export const operator = env.OPERATOR
 
 export const STARTUP = 'https://lei.example.com'
 export const OTHER = 'https://carriers.example.com'
@@ -43,6 +45,8 @@ export async function register(over: Partial<RegisterInput> = {}): Promise<Regis
   return result as Registered
 }
 
+export const check = (key: string, startup = STARTUP) => keys.verify({ key, startup })
+
 export const purchase = (identityId: string, over: Partial<PurchaseEvent> = {}): PurchaseEvent => ({
   eventId: `evt-${crypto.randomUUID()}`,
   env: 'test',
@@ -57,7 +61,11 @@ export const purchase = (identityId: string, over: Partial<PurchaseEvent> = {}):
 })
 
 /** The entrypoint with some bindings replaced, to break them. */
-export const entrypoint = (over: Partial<Env>) => new IdentityKeys(createExecutionContext(), { ...env, ...over } as Env)
+export function entrypoint(over: Partial<Env>): IdentityKeys
+export function entrypoint<T>(over: Partial<Env>, type: new (ctx: ExecutionContext, env: Env) => T): T
+export function entrypoint(over: Partial<Env>, type: new (ctx: ExecutionContext, env: Env) => unknown = IdentityKeys) {
+  return new type(createExecutionContext(), { ...env, ...over } as Env)
+}
 
 /** A namespace whose objects fail in one method, before or after it has run. */
 export function failing<T extends 'IDENTITIES' | 'GATE'>(name: T, method: string, when: 'before' | 'after' = 'before'): Env[T] {
