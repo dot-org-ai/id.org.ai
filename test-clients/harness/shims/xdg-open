@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for the system's browser opener: a test must not open a window.
+exit 0
