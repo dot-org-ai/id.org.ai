@@ -4,17 +4,14 @@ This file provides guidance to Claude Code when working on the id.org.ai codebas
 
 ## Project Overview
 
-**id.org.ai — Agent-First Identity**
+Let people and agents prove who they are and whom they represent across applications.
 
-"Humans. Agents. Identity."
-
-id.org.ai is an open identity standard for the agent era. It provides universal identity for humans (via WorkOS AuthKit), AI agents (via Ed25519 keypairs and GitHub identity), and organizations (groups of both). This is the core primitive of identity and auth — .do, .studio, headless.ly, and any third-party application can build on top of it.
-
-The core innovation is **claim-by-commit**: agents operate anonymously first, then the human claims the tenant by committing a GitHub Action workflow file. The commit IS the identity — GitHub authenticates who pushed.
+Follow [DEV.md](DEV.md) and the [roadmap](ROADMAP.md) for current work. A GitHub claim can link an identity to a tenant. Check the current delegation and requested resource before relying on that link for access.
 
 ## Architecture
 
-See `README.md` for the full architecture document, including:
+[README.md](README.md) covers the architecture and earlier design proposals.
+
 - Connect → Operate → Claim flow
 - Three auth layers (Anonymous, Cryptographic, Identity)
 - Progressive capability tiers (L0-L3)
