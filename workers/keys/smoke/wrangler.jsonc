@@ -1,7 +1,7 @@
 {
   "$schema": "../../../node_modules/wrangler/config-schema.json",
   // Runs on your machine with `wrangler dev` and calls the hosted Test issuer
-  // through remote service bindings. Never deployed. See ../README.md.
+  // through remote service bindings. Never deployed. See ../OPERATING.md.
   "name": "test-identity-keys-smoke",
   "account_id": "b6641681fe423910342b9ffa1364c76d",
   "main": "index.ts",

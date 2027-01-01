@@ -19,21 +19,22 @@ export const MAX_KEY_RECORDS = 1000
 interface StoredKey {
   id: string
   hash: string
-  startup: string
   createdAt: number
   revoked?: true
 }
 
 interface IdentityRecord {
   id: string
+  /** The one startup where its keys work. */
+  startup: string
   /** 30 days after registration. A purchase can move the real end later: see `#claimUntil`. */
   claimBy: number
   /** When the last purchase ends. */
   paidUntil?: number
   claimHash: string
   keys: StoredKey[]
-  /** Until when unclaimed keys work, by startup. */
-  access: Record<string, number>
+  /** Until when its keys work while nobody has claimed it. */
+  expiresAt: number
   /** True once the agent has shown its key, or a claim or the operator has acted. The key is then never replaced. */
   used: boolean
   frozen?: true
@@ -64,28 +65,28 @@ export class IdentityObject extends DurableObject<Env> {
   async enrol(e: Enrolment): Promise<{ ok: true; expiresAt: number } | Refused<'request_used'>> {
     const before = this.#load()
     if (before?.used || (e.late && !before?.paidUntil)) return { ok: false, reason: 'request_used' }
-    const claimBy = e.at + CLAIM_WINDOW_MS
-    const expiresAt = e.at + e.claimWithinSeconds * 1000
-    this.ctx.storage.kv.put<IdentityRecord>('identity', {
+    const record: IdentityRecord = {
       id: e.id,
-      claimBy,
-      access: { [e.startup]: expiresAt },
+      startup: e.startup,
+      claimBy: e.at + CLAIM_WINDOW_MS,
+      expiresAt: e.at + e.claimWithinSeconds * 1000,
       used: false,
       ...before,
       claimHash: e.claimHash,
-      keys: [{ id: e.keyId, hash: e.keyHash, startup: e.startup, createdAt: Date.now() }],
-    })
-    if (!before) await this.ctx.storage.setAlarm(claimBy + KEEP_MS)
-    return { ok: true, expiresAt: before?.access[e.startup] ?? expiresAt }
+      keys: [{ id: e.keyId, hash: e.keyHash, createdAt: Date.now() }],
+    }
+    this.ctx.storage.kv.put('identity', record)
+    if (!before) await this.ctx.storage.setAlarm(record.claimBy + KEEP_MS)
+    return { ok: true, expiresAt: record.expiresAt }
   }
 
   verify(keyHash: string, startup: unknown): VerifyResult {
     const record = this.#load()
     const key = record?.keys.find((k) => sameHash(k.hash, keyHash))
     if (!record || !key) return { valid: false, reason: 'unknown' }
-    if (key.startup !== startup) return { valid: false, reason: 'wrong_startup' }
+    if (record.startup !== startup) return { valid: false, reason: 'wrong_startup' }
     if (key.revoked || record.frozen) return { valid: false, reason: 'revoked' }
-    const expiresAt = record.access[key.startup]
+    const { expiresAt } = record
     const over = !record.owner && expiresAt <= Date.now()
     if (over && this.#lapsed(record) === 'expired') return { valid: false, reason: 'expired' }
     if (!record.used) this.#save(record)
@@ -101,7 +102,7 @@ export class IdentityObject extends DurableObject<Env> {
     const record = this.#load()!
     if (record.keys.filter((k) => !k.revoked).length >= MAX_LIVE_KEYS) return { ok: false, reason: 'too_many_keys' }
     if (record.keys.length >= MAX_KEY_RECORDS) record.keys.splice(record.keys.findIndex((k) => k.revoked), 1)
-    record.keys.push({ id: keyId, hash: keyHash, startup, createdAt: Date.now() })
+    record.keys.push({ id: keyId, hash: keyHash, createdAt: Date.now() })
     this.#save(record)
     return proof.level === 'account' ? { ok: true } : { ok: true, expiresAt: proof.expiresAt }
   }
@@ -118,9 +119,10 @@ export class IdentityObject extends DurableObject<Env> {
 
   /** Stops the key presented, whatever its state, so a repeat after a lost reply succeeds too. */
   revokeSelf(keyHash: string, startup: string): { ok: true; idle: boolean } | Exclude<RevokeSelfResult, { ok: true }> {
-    const key = this.#load()?.keys.find((k) => sameHash(k.hash, keyHash))
-    if (!key) return { ok: false, reason: 'unknown' }
-    return key.startup === startup ? this.revoke(key.id) : { ok: false, reason: 'wrong_startup' }
+    const record = this.#load()
+    const key = record?.keys.find((k) => sameHash(k.hash, keyHash))
+    if (!record || !key) return { ok: false, reason: 'unknown' }
+    return record.startup === startup ? this.revoke(key.id) : { ok: false, reason: 'wrong_startup' }
   }
 
   list(): ListKeysResult {
@@ -128,9 +130,9 @@ export class IdentityObject extends DurableObject<Env> {
     if (!record) return { ok: false, reason: 'unknown' }
     const status = (key: StoredKey) => {
       if (key.revoked || record.frozen) return 'revoked'
-      return record.owner || record.access[key.startup] > Date.now() ? 'active' : this.#lapsed(record)
+      return record.owner || record.expiresAt > Date.now() ? 'active' : this.#lapsed(record)
     }
-    return { ok: true, keys: record.keys.map((k) => ({ keyId: k.id, startup: k.startup, createdAt: k.createdAt, status: status(k) })) }
+    return { ok: true, keys: record.keys.map((k) => ({ keyId: k.id, startup: record.startup, createdAt: k.createdAt, status: status(k) })) }
   }
 
   freeze(): ChangeResult {
@@ -141,11 +143,11 @@ export class IdentityObject extends DurableObject<Env> {
     return { ok: true }
   }
 
-  /** Why this identity cannot buy at the startup, or null. A revoked key counts: what was paid is kept. */
+  /** Why this identity cannot buy at the startup, or null. Its keys may all be revoked: what was paid is kept. */
   purchaseRefusal(startup: string): Exclude<PurchaseResult, { ok: true }> | null {
     const record = this.#load()
     if (!record) return { ok: false, reason: 'unknown' }
-    return record.access[startup] === undefined ? { ok: false, reason: 'no_key_at_startup' } : null
+    return record.startup === startup ? null : { ok: false, reason: 'no_key_at_startup' }
   }
 
   /** Later expiry wins, so repeats and events out of order are harmless. Revoked and frozen keys stay so. */
@@ -153,10 +155,10 @@ export class IdentityObject extends DurableObject<Env> {
     const refused = this.purchaseRefusal(startup)
     if (refused) return refused
     const record = this.#load()!
-    record.access[startup] = Math.max(record.access[startup], expiresAt)
+    record.expiresAt = Math.max(record.expiresAt, expiresAt)
     record.paidUntil = Math.max(record.paidUntil ?? 0, expiresAt)
     this.ctx.storage.kv.put('identity', record) // not `used`: see `enrol`
-    return { ok: true, expiresAt: record.access[startup] }
+    return { ok: true, expiresAt: record.expiresAt }
   }
 
   /**

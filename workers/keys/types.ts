@@ -74,7 +74,7 @@ export type ClaimResult =
   | { ok: true; status: 'claimed' | 'pending'; id: string }
   | Refused<'unknown' | 'frozen' | 'expired' | 'already_claimed' | 'other_repository'>
 
-/** What each service binding offers. Every method can throw `identity_unavailable`: nothing is known then, so try again. */
+/** What each service binding offers. Any method can throw. Treat every throw as unavailable, whatever its text, and try again. */
 export interface IdentityKeysApi {
   register(input: RegisterInput): Promise<RegisterResult>
   verify(input: KeyProof): Promise<VerifyResult>
