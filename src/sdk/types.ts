@@ -250,6 +250,9 @@ export interface IdentityStub {
   // many race. See IdentityDO.takeOnce.
   takeOnce(input: { key: string }): Promise<{ value: unknown }>
 
+  // ── Refresh token rotation: one atomic step. See IdentityDO.rotateRefreshToken.
+  rotateRefreshToken<T extends { id: string; revoked: boolean }>(input: import('./oauth/refresh-rotation').RotateRefreshTokenInput<T>): Promise<import('./oauth/refresh-rotation').RotateRefreshTokenResult<T>>
+
   // Atomic fixed-window counter: increments `key` and reports whether the
   // post-increment count is within `max` for the current `windowMs` window.
   // A refused call does not increment. See IdentityDO.consumeBudget.

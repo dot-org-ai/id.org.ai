@@ -112,12 +112,12 @@ export function createOAuthProvider(env: Env, request?: Request, extra: { render
         const result = await stub.takeOnce({ key })
         return (result?.value ?? undefined) as T | undefined
       },
-      // Atomic first claim (the DO's increment-and-check budget with max 1):
-      // a refresh token rotates for exactly one of N parallel refreshes.
+      // Atomic first claim (the DO's increment-and-check budget with max 1).
       async claimOnce(key: string, ttlMs: number): Promise<boolean> {
         const result = await stub.consumeBudget({ key, max: 1, windowMs: ttlMs })
         return result.allowed
       },
+      rotateRefreshToken: (input) => stub.rotateRefreshToken(input),
     },
     config: {
       issuer: base,
@@ -168,8 +168,8 @@ export function createOAuthProvider(env: Env, request?: Request, extra: { render
       },
     }),
     // ADR-0007 (BLOCKER 2): trusted-account audit emission. The provider
-    // only invokes this for trusted-account flows; DCR'd clients are
-    // intentionally untouched.
+    // only invokes this for trusted-account flows and for a refresh token
+    // repeated within its grace (any client).
     auditEmit: async (event) => {
       // logFireAndForget on the DO swallows errors; we add one more layer
       // here so even an RPC-level failure can't break /oauth/token.

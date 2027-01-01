@@ -4,7 +4,7 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { Browser } from './harness/browser'
-import { deviceGrant, expire, introspect, newPerson, post, refresh, revoke, signedIn, userinfo, type Tokens } from './harness/issuer'
+import { deviceGrant, expire, introspect, newPerson, post, refresh, revoke, rotatedAgo, signedIn, userinfo, type Tokens } from './harness/issuer'
 
 const CLIENT = 'auto_dev_cli'
 
@@ -80,19 +80,20 @@ describe('an unattended refresh loop', () => {
 })
 
 describe('a refresh that is refused', () => {
-  it('of simultaneous refreshes of one token, exactly one is answered', async () => {
+  it('simultaneous refreshes of one token are all answered, with one successor', async () => {
     const grant = await deviceGrant(CLIENT, browser)
     const answers = await Promise.all(Array.from({ length: 8 }, () => refresh(CLIENT, grant.refresh_token)))
-    expect(answers.filter((a) => a.status === 200)).toHaveLength(1)
-    for (const a of answers.filter((a) => a.status !== 200)) expect(a).toMatchObject({ status: 400, body: { error: 'invalid_grant' } })
+    expect(answers.map((a) => a.status)).toEqual(Array(8).fill(200))
+    expect(new Set(answers.map((a) => a.body.refresh_token)).size).toBe(1)
+    for (const a of answers) expect((await userinfo(a.body.access_token)).status).toBe(200)
   })
 
-  // Pinned, not endorsed: there is no grace for a client that never received
-  // the answer to its refresh, or for a second process that had the old token.
-  it('today: using a refresh token a second time ends the whole sign-in', async () => {
+  it('a refresh token used a second time answers the same successor for 10 seconds, then ends the whole sign-in', async () => {
     const grant = await deviceGrant(CLIENT, browser)
     const { body: next } = await refresh(CLIENT, grant.refresh_token)
+    expect((await refresh(CLIENT, grant.refresh_token)).body.refresh_token).toBe(next.refresh_token)
     expect((await userinfo(next.access_token)).status).toBe(200)
+    await rotatedAgo(grant.refresh_token, 11_000)
     expect(await refresh(CLIENT, grant.refresh_token)).toMatchObject({ status: 400, body: { error: 'invalid_grant' } })
     expect((await userinfo(next.access_token)).status).toBe(401)
     expect(await refresh(CLIENT, next.refresh_token)).toMatchObject({ status: 400, body: { error: 'invalid_grant' } })

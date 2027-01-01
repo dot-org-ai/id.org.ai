@@ -59,6 +59,12 @@ export async function expire(token: string): Promise<void> {
   if (!res.ok) throw new Error(`expire: ${await res.text()}`)
 }
 
+/** Let time pass since a refresh token was rotated. */
+export async function rotatedAgo(token: string, ms: number): Promise<void> {
+  const res = await fetch(issuerUrl('/__test/rotated-ago'), { method: 'POST', body: JSON.stringify({ token, ms }) })
+  if (!res.ok) throw new Error(`rotatedAgo: ${await res.text()}`)
+}
+
 /** A device grant without a CLI's five-second poll: approve first, then collect. */
 export async function deviceGrant(clientId: string, browser: Browser): Promise<Tokens> {
   const { body: device } = await post('/oauth/device', { client_id: clientId, scope: 'openid profile email' })

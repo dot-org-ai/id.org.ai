@@ -335,14 +335,15 @@ describe('review round 1 regressions', () => {
     expect(new URL(ok.headers.get('location')!).searchParams.get('code')).toBeTruthy()
   })
 
-  it('P2: a refresh token rotates once under parallel refreshes', async () => {
+  it('P2: a refresh token rotates once under parallel refreshes: everyone gets the one successor', async () => {
     const client = await register({ client_name: 'Parallel refresher', redirect_uris: [MCP_REDIRECT], token_endpoint_auth_method: 'none' })
     const { verifier, challenge } = await pkce()
     const cookies = await signIn()
     const back = await consent(authorizeUrl(client.client_id, MCP_REDIRECT, challenge, 's', { scope: 'openid offline_access' }), cookies)
     const t = await token({ grant_type: 'authorization_code', code: back.searchParams.get('code')!, redirect_uri: MCP_REDIRECT, client_id: client.client_id, code_verifier: verifier })
     const results = await Promise.all(Array.from({ length: 5 }, () => token({ grant_type: 'refresh_token', refresh_token: t.body.refresh_token, client_id: client.client_id })))
-    expect(results.filter((r) => r.status === 200)).toHaveLength(1)
+    expect(results.map((r) => r.status)).toEqual([200, 200, 200, 200, 200])
+    expect(new Set(results.map((r) => r.body.refresh_token)).size).toBe(1)
   })
 })
 

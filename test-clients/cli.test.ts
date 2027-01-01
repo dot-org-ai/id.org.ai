@@ -75,6 +75,21 @@ describe.concurrent.each(VERSIONS)('%s', (cli) => {
     }
   })
 
+  it('two processes refreshing at the same expiry both stay signed in, expiry after expiry', async () => {
+    const { person, grant, machine } = await signedInMachine('together')
+    let previous = grant.refresh_token
+    for (let hour = 1; hour <= 3; hour++) {
+      await expire(machine.token!.accessToken)
+      machine.passAnHour()
+      for (const whoami of await machine.runTogether(cli, ['whoami'], 2)) expect(whoami.output).toContain(person.email)
+      const refreshes = machine.calls().filter((c) => c.path === '/oauth/token')
+      expect(refreshes).toMatchObject([1, 2].map(() => ({ status: 200, body: { client_id: CLIENT, refresh_token: previous } })))
+      expect(machine.token!.refreshToken).not.toBe(previous)
+      previous = machine.token!.refreshToken!
+    }
+    expect((await userinfo(machine.token!.accessToken)).status).toBe(200)
+  })
+
   it('does not refresh before the expiry it was given, even if the server ended the token', async () => {
     const { machine, grant } = await signedInMachine('early')
     await expire(grant.access_token)

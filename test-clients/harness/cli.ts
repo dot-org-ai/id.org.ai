@@ -37,7 +37,7 @@ export class Machine {
   readonly files = [join(this.home, '.id.org.ai', 'token'), join(this.home, '.oauth.do', 'token')]
   private readonly callLog = join(this.home, 'calls.jsonl')
 
-  async run(cli: Cli, args: string[], onOutput?: (output: string) => void): Promise<{ code: number | null; output: string }> {
+  async run(cli: Cli, args: string[], onOutput?: (output: string) => void, env: Record<string, string> = {}): Promise<{ code: number | null; output: string }> {
     const child = spawn(process.execPath, [CLIS[cli], ...args], {
       cwd: this.home,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -55,6 +55,7 @@ export class Machine {
         TEST_ISSUER: inject('issuer'),
         TEST_HOME: this.home,
         TEST_CALLS: this.callLog,
+        ...env,
       },
     })
     let raw = ''
@@ -72,6 +73,12 @@ export class Machine {
     })
     clearTimeout(late)
     return { code, output: text() }
+  }
+
+  /** `count` processes of one CLI that all refresh at the same moment, with the token they all read. */
+  runTogether(cli: Cli, args: string[], count: number) {
+    const TEST_TOGETHER = JSON.stringify([join(this.home, `together-${crypto.randomUUID()}`), count])
+    return Promise.all(Array.from({ length: count }, () => this.run(cli, args, undefined, { TEST_TOGETHER })))
   }
 
   /** `login`, with the person deciding in their browser as soon as the link is printed. */

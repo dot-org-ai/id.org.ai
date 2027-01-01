@@ -374,7 +374,7 @@ describe('2. RFC 8707 resource indicators and audience', () => {
     expect((await introspect(provider, t2.access_token)).aud).toBe('https://rs.example/API/')
   })
 
-  it('refresh rotates once: of parallel refreshes with one token, one wins', async () => {
+  it('refresh rotates once: of parallel refreshes with one token, one rotates and the rest get its successor', async () => {
     const p = makeProvider(createStorage(true, true))
     const id = await register(p)
     const back = await authorizeThroughConsent(p, id, { scope: 'openid offline_access' })
@@ -388,7 +388,9 @@ describe('2. RFC 8707 resource indicators and audience', () => {
         }),
       )
     const results = await Promise.all(Array.from({ length: 5 }, refreshOnce))
-    expect(results.filter((r) => r.status === 200)).toHaveLength(1)
+    expect(results.map((r) => r.status)).toEqual([200, 200, 200, 200, 200])
+    const answers = (await Promise.all(results.map((r) => r.json()))) as Array<{ refresh_token: string }>
+    expect(new Set(answers.map((a) => a.refresh_token)).size).toBe(1)
   })
 
   it('refresh keeps the audience and refuses a different one', async () => {

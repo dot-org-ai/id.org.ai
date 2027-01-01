@@ -52,6 +52,7 @@
 // more ergonomic API surface for external consumers.
 // ============================================================================
 
+import { isWithinGrace, rotateRefreshToken, type RotateRefreshTokenInput, type RotateRefreshTokenResult, type Rotation } from './refresh-rotation'
 import { SigningKeyManager, signJWT, verifyJWTWithKeyManager, type AccessTokenClaims } from '../jwt/signing'
 import {
   ACCESS_TOKEN_JWT_TTL,
@@ -232,6 +233,7 @@ interface RefreshToken {
    */
   grantedAt?: number
   orgId?: string               // the grant's workspace, carried through every rotation
+  rotated?: Rotation           // set when this token was rotated (./refresh-rotation.ts)
 }
 
 // Internal storage type — see OAuthDeviceCode in ./types.ts for canonical API type
@@ -479,11 +481,15 @@ type StorageLike = {
   take?<T = unknown>(key: string): Promise<T | undefined>
   /**
    * True for exactly one caller per key (an atomic first-claim in the
-   * IdentityDO). Used so a refresh token rotates once: of N parallel
-   * refreshes with one token, one wins. Optional: without it, rotation is
-   * get-then-put as before.
+   * IdentityDO). Used so an approved device code issues tokens once.
+   * Optional: without it, that is get-then-put.
    */
   claimOnce?(key: string, ttlMs: number): Promise<boolean>
+  /**
+   * `rotateRefreshToken` run as one atomic step (the IdentityDO's method of
+   * that name). Optional: without it the same steps run one by one.
+   */
+  rotateRefreshToken?(input: RotateRefreshTokenInput<RefreshToken>): Promise<RotateRefreshTokenResult<RefreshToken>>
 }
 
 // ============================================================================
@@ -639,6 +645,35 @@ const AUTH_CODE_TTL = 600                   // 10 minutes
 const DEVICE_CODE_TTL = 1800               // 30 minutes
 const DEVICE_POLL_INTERVAL = 5             // 5 seconds
 const DEVICE_POLL_INTERVAL_MAX = 60        // slow_down never asks for more than this
+
+/** A refresh token record for a grant: REFRESH_TOKEN_TTL from now. */
+function newRefreshToken(grant: Pick<RefreshToken, 'clientId' | 'identityId' | 'scopes' | 'family' | 'resource' | 'consumerHost' | 'signIn' | 'grantedAt' | 'orgId'>): RefreshToken {
+  const { clientId, identityId, scopes, family, resource, consumerHost, signIn, grantedAt, orgId } = grant
+  const now = Date.now()
+  return {
+    id: generateId('rt_'),
+    clientId,
+    identityId,
+    scopes,
+    family,
+    revoked: false,
+    expiresAt: now + REFRESH_TOKEN_TTL * 1000,
+    createdAt: now,
+    ...(resource !== undefined && { resource }),
+    ...(consumerHost !== undefined && { consumerHost }),
+    ...(signIn && { signIn }),
+    grantedAt,
+    ...(orgId !== undefined && { orgId }),
+  }
+}
+
+/** Indexes for revocation: the family's tokens, and the grant's families. */
+function refreshTokenIndex(t: RefreshToken): Record<string, unknown> {
+  return {
+    [`fam:${t.family}:rt:${t.id}`]: 1,
+    [grantIndexKey(t.identityId, t.clientId, t.family)]: { createdAt: t.createdAt, ...(t.orgId !== undefined && { orgId: t.orgId }) },
+  }
+}
 
 // ============================================================================
 // OAuthProvider
@@ -2063,12 +2098,14 @@ export class OAuthProvider {
     }
 
     // ── Check if revoked (replay detection) ─────────────────────────────
-    if (tokenData.revoked) {
-      // A revoked token was reused — possible token theft!
-      // Revoke the entire rotation family
+    // A revoked token was reused — possible token theft! Revoke the entire
+    // rotation family. A repeat just after the rotation goes on instead; the
+    // rotation below decides.
+    const replayed = async () => {
       await this.revokeRefreshTokenFamily(tokenData.family)
       return oauthError('invalid_grant', 'Refresh token has been revoked')
     }
+    if (tokenData.revoked && !isWithinGrace(tokenData.rotated)) return replayed()
 
     // ── Check expiration ────────────────────────────────────────────────
     if (tokenData.expiresAt < Date.now()) {
@@ -2077,7 +2114,7 @@ export class OAuthProvider {
 
     // ── RFC 8707: a resource sent with the refresh must be the grant's ───
     const target = this.tokenRequestResource(body, tokenData.resource)
-    if (!target.ok) return target.response
+    if (!target.ok) return tokenData.revoked ? replayed() : target.response
 
     // A grant made for a workspace (org_id, backend.md#b6) refreshes only while
     // the Person is still in it (phase 5 review S1). Refused before the token
@@ -2085,11 +2122,6 @@ export class OAuthProvider {
     // so the same token works again once the answer is yes.
     if (tokenData.orgId !== undefined && !(await this.isOrgMember(tokenData.identityId, tokenData.orgId))) {
       return oauthError('invalid_grant', 'No longer a member of the workspace this grant was made for')
-    }
-
-    // ── Rotate once: of parallel refreshes with this token, one wins ─────
-    if (this.storage.claimOnce && !(await this.storage.claimOnce(`rt-rotation:${refreshTokenId}`, REFRESH_TOKEN_TTL * 1000 + 60_000))) {
-      return oauthError('invalid_grant', 'Refresh token has already been used')
     }
 
     // ── The grant (or this family) may have been revoked: refuse, whatever
@@ -2100,14 +2132,7 @@ export class OAuthProvider {
       return oauthError('invalid_grant', 'Refresh token has been revoked')
     }
 
-    // ── Rotate: revoke old refresh token ────────────────────────────────
-    await this.storage.put(`refresh:${refreshTokenId}`, {
-      ...tokenData,
-      revoked: true,
-    } satisfies RefreshToken)
-
-    // ── Issue new token pair (same family for rotation tracking) ─────────
-    return this.issueTokenPair({
+    const grant = {
       clientId,
       identityId: tokenData.identityId,
       scopes: tokenData.scopes,
@@ -2121,7 +2146,36 @@ export class OAuthProvider {
       grantedAt,
       // The grant's workspace stays with every rotation.
       orgId: tokenData.orgId,
-    })
+    }
+
+    // ── Rotate: retire this token and store its successor in one step. Of
+    //    parallel refreshes one rotates; the rest get the same successor ───
+    const successor = newRefreshToken(grant)
+    const scope = (body.scope?.split(' ').filter(Boolean) ?? tokenData.scopes).slice().sort()
+    const input = { id: refreshTokenId, request: JSON.stringify([target.resource ?? null, scope]), successor, index: refreshTokenIndex(successor) }
+    const rotation = this.storage.rotateRefreshToken
+      ? await this.storage.rotateRefreshToken(input)
+      : await rotateRefreshToken<RefreshToken>({ get: (key) => this.storage.get(key), put: (entries) => this.putAll(entries) }, input)
+    if (rotation.outcome === 'replayed') return replayed()
+    if (rotation.outcome === 'claimed') return oauthError('invalid_grant', 'Refresh token has already been used')
+    if (rotation.outcome === 'repeated') {
+      await this.safeEmitAudit({
+        event: 'oauth.refresh.repeated',
+        actor: tokenData.identityId,
+        target: tokenData.family,
+        metadata: { clientId, identityId: tokenData.identityId, afterMs: rotation.afterMs },
+      })
+    }
+
+    // ── Issue the new pair (same family for rotation tracking) ───────────
+    return this.issueTokenPair({ ...grant, refreshToken: rotation.outcome === 'repeated' ? rotation.successor : successor })
+  }
+
+  /** Store a refresh token and its indexes one by one (see StorageLike.rotateRefreshToken). */
+  private async putAll(entries: Record<string, unknown>): Promise<void> {
+    for (const [key, value] of Object.entries(entries)) {
+      await this.storage.put(key, value, key.startsWith('refresh:') ? { expirationTtl: REFRESH_TOKEN_TTL + 60 } : undefined)
+    }
   }
 
   /**
@@ -2455,6 +2509,8 @@ export class OAuthProvider {
      * id_token and the JWT access token. Absent: nothing changes.
      */
     orgId?: string
+    /** The refresh token to answer with, already stored by a rotation. */
+    refreshToken?: RefreshToken
   }): Promise<Response> {
     const { clientId, identityId, scopes, family, nonce, consumerHost, signIn, orgId } = options
     const grantedAt = options.grantedAt ?? Date.now()
@@ -2462,7 +2518,6 @@ export class OAuthProvider {
     const tokenAudience = options.accessResource ?? resource
     const now = Date.now()
     const accessTokenId = generateId('at_')
-    const refreshTokenId = generateId('rt_')
     const tokenFamily = family || crypto.randomUUID()
     const issuer = this.config.issuer
 
@@ -2498,22 +2553,6 @@ export class OAuthProvider {
       ...(orgId !== undefined && { orgId }),
     }
 
-    const refreshToken: RefreshToken = {
-      id: refreshTokenId,
-      clientId,
-      identityId,
-      scopes,
-      family: tokenFamily,
-      revoked: false,
-      expiresAt: now + REFRESH_TOKEN_TTL * 1000,
-      createdAt: now,
-      ...(resource !== undefined && { resource }),
-      ...(consumerHost !== undefined && { consumerHost }),
-      ...(signIn && { signIn }),
-      grantedAt,
-      ...(orgId !== undefined && { orgId }),
-    }
-
     if (!jwt) {
       await this.storage.put(`access:${accessTokenId}`, accessToken, {
         expirationTtl: ACCESS_TOKEN_TTL + 60,
@@ -2521,12 +2560,8 @@ export class OAuthProvider {
       await this.storage.put(`fam:${tokenFamily}:at:${accessTokenId}`, 1)
     }
 
-    await this.storage.put(`refresh:${refreshTokenId}`, refreshToken, {
-      expirationTtl: REFRESH_TOKEN_TTL + 60,
-    })
-    // Indexes for revocation: the family's tokens, and the grant's families.
-    await this.storage.put(`fam:${tokenFamily}:rt:${refreshTokenId}`, 1)
-    await this.storage.put(grantIndexKey(identityId, clientId, tokenFamily), { createdAt: now, ...(orgId !== undefined && { orgId }) })
+    const refreshToken = options.refreshToken ?? newRefreshToken({ ...options, family: tokenFamily, grantedAt })
+    if (!options.refreshToken) await this.putAll({ [`refresh:${refreshToken.id}`]: refreshToken, ...refreshTokenIndex(refreshToken) })
 
     // ADR-0007 (BLOCKER 2): emit token-issuance audit for trusted-account
     // flows. Trace points: access token id, refresh token id, consumer host.
@@ -2539,7 +2574,7 @@ export class OAuthProvider {
           clientId,
           identityId,
           redirectUriHost: consumerHost,
-          refreshTokenId,
+          refreshTokenId: refreshToken.id,
           scopes,
         },
       })
@@ -2589,7 +2624,7 @@ export class OAuthProvider {
       access_token: accessTokenValue,
       token_type: 'Bearer',
       expires_in: accessExpiresIn,
-      refresh_token: refreshTokenId,
+      refresh_token: refreshToken.id,
       scope: scopes.join(' '),
       ...(idToken && { id_token: idToken }),
     })

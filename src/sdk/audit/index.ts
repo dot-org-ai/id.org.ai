@@ -101,6 +101,7 @@ export const AUDIT_EVENTS = {
   OAUTH_CLIENT_REGISTERED: 'oauth.client.registered',
   OAUTH_CODE_ISSUED: 'oauth.code.issued',
   OAUTH_TOKEN_ISSUED: 'oauth.token.issued',
+  OAUTH_REFRESH_REPEATED: 'oauth.refresh.repeated',
   OAUTH_TOKEN_REVOKED: 'oauth.token.revoked',
 } as const
 

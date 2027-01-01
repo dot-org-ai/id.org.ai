@@ -20,6 +20,7 @@
  *   - Session validation and lifecycle
  */
 
+import { rotateRefreshToken, type RotateRefreshTokenInput, type RotateRefreshTokenResult } from '../../sdk/oauth/refresh-rotation'
 import { DurableObject } from 'cloudflare:workers'
 // errorJson/ErrorCode no longer needed — fetch() is health-check only, all routes are RPC
 // crypto/keys imports removed — now handled by KeyService (Phase 5)
@@ -721,6 +722,13 @@ export class IdentityDO extends DurableObject<IdentityEnv> {
     if (value === undefined) return { value: undefined }
     await this.ctx.storage.delete(input.key)
     return { value }
+  }
+
+  // ─── Refresh token rotation (RPC) ─────────────────────────────────────
+  //
+  // Retire a token and store its successor in ONE call (refresh-rotation.ts).
+  async rotateRefreshToken<T extends { id: string; revoked: boolean }>(input: RotateRefreshTokenInput<T>): Promise<RotateRefreshTokenResult<T>> {
+    return rotateRefreshToken({ get: (key) => this.ctx.storage.get(key), put: (entries) => this.ctx.storage.put(entries) }, input)
   }
 
   // ─── Fixed-window budgets (RPC) ───────────────────────────────────────
