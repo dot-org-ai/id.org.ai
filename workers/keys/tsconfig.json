@@ -1,0 +1,17 @@
+{
+  // Typechecks the Test identity issuer, its tests and the src/** it imports.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-pool-workers"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["*.ts", "smoke/*.ts", "test/*.ts"],
+  "exclude": ["vitest.config.ts"]
+}
