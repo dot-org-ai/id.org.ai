@@ -3,7 +3,8 @@ import { vi } from 'vitest'
 import * as jose from 'jose'
 import { handleClaim } from '../claim'
 import { IdentityKeys, type IdentityOperator, type IdentityPurchases } from '../index'
-import type { Env, PurchaseEvent, RegisterInput, RegisterResult } from '../types'
+import type { Env } from '../env'
+import type { PurchaseEvent, RegisterInput, RegisterResult } from '../types'
 
 export const env = testEnv as unknown as Env & { KEYS: Service<IdentityKeys>; PURCHASES: Service<IdentityPurchases>; OPERATOR: Service<IdentityOperator> }
 /** The issuer as each caller sees it: RPC over a service binding to one entrypoint. */
@@ -46,6 +47,9 @@ export async function register(over: Partial<RegisterInput> = {}): Promise<Regis
 }
 
 export const check = (key: string, startup = STARTUP) => keys.verify({ key, startup })
+
+/** What `verify` says when a key's time is over and the identity can still be claimed. */
+export const lapsed = (r: { id: string; keyId: string }) => ({ valid: false, reason: 'claim_required', id: r.id, keyId: r.keyId })
 
 export const purchase = (identityId: string, over: Partial<PurchaseEvent> = {}): PurchaseEvent => ({
   eventId: `evt-${crypto.randomUUID()}`,
@@ -99,17 +103,18 @@ export interface Push {
   branch?: string
   audience?: string
   issuer?: string
-  expires?: number
+  /** Null leaves `exp` out. */
+  expires?: number | null
   forged?: boolean
 }
 
 export async function githubToken({ claims = {}, branch = 'main', audience = ISSUER, issuer = 'https://token.actions.githubusercontent.com', expires = Date.now() + 5 * MINUTE, forged = false }: Push = {}): Promise<string> {
-  return new jose.SignJWT({ ...APP, ...ALICE, ref: `refs/heads/${branch}`, event_name: 'push', ...claims })
+  const token = new jose.SignJWT({ ...APP, ...ALICE, ref: `refs/heads/${branch}`, event_name: 'push', ...claims })
     .setProtectedHeader({ alg: 'RS256', kid: 'k1' })
     .setIssuer(issuer)
     .setAudience(audience)
-    .setExpirationTime(Math.floor(expires / 1000))
-    .sign((await (forged ? strangerPair : pair)).privateKey)
+  if (expires !== null) token.setExpirationTime(Math.floor(expires / 1000))
+  return token.sign((await (forged ? strangerPair : pair)).privateKey)
 }
 
 export const claimRequest = (token: string | null, body: unknown) =>

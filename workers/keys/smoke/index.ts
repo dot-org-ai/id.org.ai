@@ -38,10 +38,13 @@ export async function smoke({ KEYS: keys, PURCHASES: purchases, OPERATOR: operat
   const second = await keys.issueKey({ key: r.key, startup })
   expect('another key', second, { ok: true, id: r.id, expiresAt: event.expiresAt })
   expect('an identity id is not a key', await keys.issueKey({ key: r.id, startup }), { ok: false, reason: 'unknown' })
+  if (!second.ok) throw new Error('another key: refused')
+  expect('a key stops itself', await keys.revokeSelf({ key: second.key, startup }), { ok: true })
+  const listed = await operator.listKeys({ identityId: r.id })
+  expect('the operator lists both keys', { states: listed.ok && listed.keys.map((k) => k.status).join() }, { states: 'active,revoked' })
   expect('revoke', await operator.revoke({ identityId: r.id, keyId: r.keyId }), { ok: true })
   expect('a revoked key', await keys.verify({ key: r.key, startup }), { valid: false, reason: 'revoked' })
-  if (!second.ok) throw new Error('another key: refused')
-  expect('the other key still works', await keys.verify({ key: second.key, startup }), { valid: true, id: r.id })
+  expect('freeze, to clean up', await operator.freeze({ identityId: r.id }), { ok: true })
   return passed
 }
 

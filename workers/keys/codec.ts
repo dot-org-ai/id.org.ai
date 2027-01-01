@@ -29,8 +29,9 @@ export function envName(env: { ENV: string }): string {
 
 /**
  * `ida_<env>_<identity id>_<secret>` for keys, `clm_<env>_…` for claim tokens.
- * The identity id routes the check to its object without a lookup. Neither
- * prefix begins like another id.org.ai credential (ses_, oai_, hly_sk_, sk_).
+ * The identity id routes the check to its object without a lookup. A key does not
+ * begin like any other id.org.ai credential (ses_, oai_, hly_sk_, sk_, clm_). A
+ * claim token shares `clm_`, and the environment after it tells the two apart.
  */
 export function mint(kind: 'ida' | 'clm', env: string, identityId: string): string {
   return `${kind}_${env}_${identityId}_${randomHex(32)}`
@@ -63,6 +64,11 @@ export function isStartup(value: unknown): value is string {
 /** How long an unclaimed key may work: a whole number of seconds, at most the claim window. */
 export function isLife(value: unknown): value is number {
   return Number.isInteger(value) && (value as number) > 0 && (value as number) * 1000 <= CLAIM_WINDOW_MS
+}
+
+/** The /48 around a /64 from `ipBucket`: one site, whose owner has 65,536 of those. Null for IPv4. */
+export function ipv6Site(bucket: string): string | null {
+  return bucket.endsWith('::/64') ? `${bucket.split(':').slice(0, 3).join(':')}::/48` : null
 }
 
 /** The address a limit counts: an IPv4 address, or the /64 an IPv6 address is in. Null if it is neither. */

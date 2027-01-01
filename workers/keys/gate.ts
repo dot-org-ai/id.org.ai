@@ -1,11 +1,12 @@
 /**
- * The one registry of registrations: request ids, rate limits, unclaimed caps
+ * The one registry of registrations: request ids, rate limits, caps
  * and the operator stop. One object, and each method runs without awaiting, so
  * concurrent calls are decided one at a time.
  */
 import { DurableObject } from 'cloudflare:workers'
-import { CLAIM_WINDOW_MS } from './codec'
-import type { Env, LimitReason, Refused } from './types'
+import { CLAIM_WINDOW_MS, ipv6Site } from './codec'
+import type { Env } from './env'
+import type { LimitReason, Refused } from './types'
 
 const HOUR_MS = 60 * 60 * 1000
 /** How long a repeated request id can replace an unused key. */
@@ -45,18 +46,19 @@ export class RegistrationGate extends DurableObject<Env> {
    * place lapses soon unless `confirm` follows, so a caller killed in between
    * leaks nothing; until then the same request id finds it and can finish.
    */
-  reserve(r: Reservation): { ok: true; id: string; at: number } | Refused<LimitReason | 'request_conflict' | 'request_used'> {
+  reserve(r: Reservation): { ok: true; id: string; at: number; late: boolean } | Refused<LimitReason | 'request_conflict'> {
     const now = this.#prune()
     if (this.#stopped(r.startup)) return { ok: false, reason: 'stopped' }
 
     const [seen] = this.#sql.exec<{ id: string; startup: string; life: number; at: number }>('SELECT id, startup, life, at FROM requests WHERE hash = ?', r.requestHash)
     if (seen) {
       if (seen.startup !== r.startup || seen.life !== r.claimWithinSeconds) return { ok: false, reason: 'request_conflict' }
-      if (now >= seen.at + REPEAT_MS) return { ok: false, reason: 'request_used' }
-      return { ok: true, id: seen.id, at: seen.at }
+      return { ok: true, id: seen.id, at: seen.at, late: now >= seen.at + REPEAT_MS }
     }
 
     const buckets: Array<[string, number]> = [[`ip:${r.ip}`, limit(this.env, 'IP_LIMIT_PER_HOUR')]]
+    const site = ipv6Site(r.ip)
+    if (site) buckets.push([`ip:${site}`, limit(this.env, 'IPV6_SITE_LIMIT_PER_HOUR')])
     if (r.network) buckets.push([`network:${r.network}`, limit(this.env, 'NETWORK_LIMIT_PER_HOUR')])
     let wait = 0
     for (const [bucket, max] of buckets) {
@@ -70,16 +72,18 @@ export class RegistrationGate extends DurableObject<Env> {
     for (const [bucket] of buckets) this.#sql.exec('INSERT INTO hits VALUES (?, ?)', bucket, now)
     this.#sql.exec('INSERT INTO requests VALUES (?, ?, ?, ?, ?)', r.requestHash, r.newId, r.startup, r.claimWithinSeconds, now)
     this.#sql.exec('INSERT INTO unclaimed VALUES (?, ?, ?)', r.newId, r.startup, now + 2 * REPEAT_MS)
-    return { ok: true, id: r.newId, at: now }
+    return { ok: true, id: r.newId, at: now, late: false }
   }
 
-  /** The identity exists: keep its place for the 30 days an unpaid one can be claimed. */
+  /**
+   * The identity exists: it holds its place while its free key works. No row
+   * means the place was already released, by a purchase for example.
+   */
   confirm(id: string, until: number): void {
-    const { rowsWritten } = this.#sql.exec('UPDATE unclaimed SET until = ? WHERE id = ?', until, id)
-    if (rowsWritten === 0) throw new Error('registration lapsed before it finished')
+    this.#sql.exec('UPDATE unclaimed SET until = ? WHERE id = ?', until, id)
   }
 
-  /** Claimed or paid: it no longer counts as unclaimed. */
+  /** Claimed, paid, frozen or without a live key: it gives its place back. Safe to repeat. */
   release(id: string): void {
     this.#sql.exec('DELETE FROM unclaimed WHERE id = ?', id)
   }
@@ -104,7 +108,7 @@ export class RegistrationGate extends DurableObject<Env> {
       )
       .one()
     if (here < limit(this.env, 'MAX_UNCLAIMED_PER_STARTUP') && all < limit(this.env, 'MAX_UNCLAIMED')) return null
-    // A claim or a purchase can free a place at any time, so never say more than an hour.
+    // A place can come free at any time, so never say more than an hour.
     return { ok: false, reason: 'capacity', retryAfterSeconds: seconds(Math.min((next ?? now) - now, HOUR_MS)) }
   }
 
@@ -122,7 +126,7 @@ function seconds(ms: number): number {
 }
 
 /** A limit that is missing or malformed stops registration instead of lifting the limit. */
-function limit(env: Env, name: 'IP_LIMIT_PER_HOUR' | 'NETWORK_LIMIT_PER_HOUR' | 'MAX_UNCLAIMED_PER_STARTUP' | 'MAX_UNCLAIMED'): number {
+function limit(env: Env, name: 'IP_LIMIT_PER_HOUR' | 'IPV6_SITE_LIMIT_PER_HOUR' | 'NETWORK_LIMIT_PER_HOUR' | 'MAX_UNCLAIMED_PER_STARTUP' | 'MAX_UNCLAIMED'): number {
   if (!/^\d{1,9}$/.test(env[name] ?? '')) throw new Error(`${name} is not set`)
   return Number(env[name])
 }

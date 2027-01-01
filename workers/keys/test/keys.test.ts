@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { listDurableObjectIds, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { IdentityPurchases } from '../index'
-import { MAX_KEYS } from '../identity'
-import { check, claim, clock, DAY, entrypoint, env, failing, HOUR, input, keys, MINUTE, operator, OTHER, purchase, purchases, register, requestId, SECOND, STARTUP } from './helpers'
+import { MAX_KEY_RECORDS, MAX_LIVE_KEYS } from '../identity'
+import { check, claim, clock, DAY, entrypoint, env, failing, HOUR, input, keys, lapsed, MINUTE, operator, OTHER, purchase, purchases, register, requestId, SECOND, STARTUP } from './helpers'
 
 beforeEach(() => void clock.start())
 afterEach(() => void clock.stop())
@@ -16,9 +16,9 @@ describe('verify', () => {
     clock.forward(HOUR - 1)
     expect(await check(r.key)).toMatchObject({ valid: true, level: 'key' })
     clock.forward(1)
-    expect(await check(r.key)).toEqual(no('claim_required'))
+    expect(await check(r.key)).toEqual(lapsed(r))
     clock.forward(30 * DAY - HOUR - 1)
-    expect(await check(r.key)).toEqual(no('claim_required'))
+    expect(await check(r.key)).toEqual(lapsed(r))
     clock.forward(1)
     expect(await check(r.key)).toEqual(no('expired'))
   })
@@ -68,15 +68,15 @@ describe('verify', () => {
 
   it('is not taken for another id.org.ai credential', async () => {
     const r = await register()
-    for (const prefix of ['ses_', 'oai_', 'hly_sk_', 'sk_', 'eyJ']) {
-      expect(r.key.startsWith(prefix)).toBe(false)
-      expect(r.claimToken.startsWith(prefix)).toBe(false)
-    }
+    for (const prefix of ['ses_', 'oai_', 'hly_sk_', 'sk_', 'eyJ', 'clm_']) expect(r.key.startsWith(prefix)).toBe(false)
+    // Production claim tokens are clm_ and hex, so the environment tells ours apart.
+    expect(r.claimToken).toMatch(/^clm_test_/)
+    expect(r.claimToken).not.toMatch(/^clm_[0-9a-f]/)
   })
 
   it('throws when the object fails: neither valid nor invalid', async () => {
     const r = await register()
-    await expect(entrypoint({ IDENTITIES: failing('IDENTITIES', 'verify') }).verify({ key: r.key, startup: STARTUP })).rejects.toThrow('killed')
+    await expect(entrypoint({ IDENTITIES: failing('IDENTITIES', 'verify') }).verify({ key: r.key, startup: STARTUP })).rejects.toThrow('identity_unavailable')
     // Called inside the object: an error thrown across RPC can keep the object's
     // file open when the test ends, and then the test pool cannot reset storage.
     await runInDurableObject(env.IDENTITIES.getByName(r.id), (object, state) => {
@@ -198,11 +198,126 @@ describe('issueKey', () => {
     expect(await issue(r.key)).toEqual({ ok: false, reason: 'revoked' })
   })
 
-  it('has a limit per identity, revoked keys included', async () => {
+  it('allows 100 live keys; a revoked one makes room', async () => {
     const r = await register()
-    const all = await Promise.all(Array.from({ length: MAX_KEYS + 5 }, () => issue(r.key)))
-    expect(all.filter((k) => k.ok)).toHaveLength(MAX_KEYS - 1)
+    const all = await Promise.all(Array.from({ length: MAX_LIVE_KEYS + 5 }, () => issue(r.key)))
+    expect(all.filter((k) => k.ok)).toHaveLength(MAX_LIVE_KEYS - 1)
     expect(all.filter((k) => !k.ok && k.reason === 'too_many_keys')).toHaveLength(6)
+    const extra = all.find((k) => k.ok)
+    if (!extra?.ok) throw new Error('refused')
+    await operator.revoke({ identityId: r.id, keyId: extra.keyId })
+    expect(await issue(r.key)).toMatchObject({ ok: true })
+    expect(await issue(r.key)).toEqual({ ok: false, reason: 'too_many_keys' })
+  })
+
+  it('remembers 1,000 keys, then forgets the oldest revoked one: rotation never ends, and no key comes back', async () => {
+    const r = await register()
+    const first = await issue(r.key)
+    if (!first.ok) throw new Error(first.reason)
+    await operator.revoke({ identityId: r.id, keyId: first.keyId })
+    await runInDurableObject(env.IDENTITIES.getByName(r.id), (_, state) => {
+      const record = state.storage.kv.get<{ keys: object[] }>('identity')!
+      for (let i = record.keys.length; i < MAX_KEY_RECORDS; i++) record.keys.push({ id: `old${i}`, hash: '0'.repeat(64), startup: STARTUP, createdAt: 0, revoked: true })
+      state.storage.kv.put('identity', record)
+    })
+    expect(await check(first.key)).toEqual(no('revoked'))
+    const next = await issue(r.key)
+    if (!next.ok) throw new Error(next.reason)
+    const list = await operator.listKeys({ identityId: r.id })
+    expect(list.ok && list.keys).toHaveLength(MAX_KEY_RECORDS)
+    expect(await check(first.key)).toEqual(no('unknown'))
+    expect(await check(r.key)).toMatchObject({ valid: true })
+    expect(await check(next.key)).toMatchObject({ valid: true })
+  })
+})
+
+describe('revokeSelf', () => {
+  const stop = (key: string, startup = STARTUP) => keys.revokeSelf({ key, startup })
+
+  it('finishes a safe rotation: new key, switch, stop the old one', async () => {
+    const old = await register()
+    const fresh = await keys.issueKey({ key: old.key, startup: STARTUP })
+    if (!fresh.ok) throw new Error(fresh.reason)
+    expect(await check(fresh.key)).toMatchObject({ valid: true, id: old.id })
+    expect(await stop(old.key)).toEqual({ ok: true })
+    expect(await check(old.key)).toEqual(no('revoked'))
+    expect(await check(fresh.key)).toMatchObject({ valid: true, id: old.id, expiresAt: old.expiresAt })
+    expect(await stop(old.key)).toEqual({ ok: true }) // after a lost reply
+  })
+
+  it('stops only the key presented, whatever else is named', async () => {
+    const [r, mallory] = [await register(), await register()]
+    const child = await keys.issueKey({ key: r.key, startup: STARTUP })
+    if (!child.ok) throw new Error(child.reason)
+    expect(await keys.revokeSelf({ key: child.key, startup: STARTUP, keyId: r.keyId } as never)).toEqual({ ok: true })
+    expect(await keys.revokeSelf({ key: mallory.key, startup: STARTUP, identityId: r.id, keyId: r.keyId } as never)).toEqual({ ok: true })
+    expect(await check(child.key)).toEqual(no('revoked'))
+    expect(await check(r.key)).toMatchObject({ valid: true })
+  })
+
+  it('works for a key whose time is over, and a purchase or claim does not bring it back', async () => {
+    const r = await register({ claimWithinSeconds: 60 })
+    clock.forward(MINUTE)
+    expect(await stop(r.key)).toEqual({ ok: true })
+    await purchases.applyPurchase(purchase(r.id))
+    expect(await check(r.key)).toEqual(no('revoked'))
+    await claim(r.claimToken)
+    expect(await check(r.key)).toEqual(no('revoked'))
+  })
+
+  it('refuses a key that is not one, or is for another startup', async () => {
+    const r = await register()
+    expect(await stop(r.key, OTHER)).toEqual({ ok: false, reason: 'wrong_startup' })
+    for (const key of [r.id, r.claimToken, `ida_test_${r.id}_${'0'.repeat(64)}`, undefined as never]) expect(await stop(key)).toEqual({ ok: false, reason: 'unknown' })
+    expect(await check(r.key)).toMatchObject({ valid: true })
+  })
+})
+
+describe('listKeys', () => {
+  const list = async (identityId: string) => {
+    const result = await operator.listKeys({ identityId })
+    if (!result.ok) throw new Error(result.reason)
+    return result.keys
+  }
+
+  it('shows every key and its state, and no secret or hash', async () => {
+    const r = await register({ claimWithinSeconds: 3600 })
+    const at = Date.now()
+    clock.forward(MINUTE)
+    const more = await keys.issueKey({ key: r.key, startup: STARTUP })
+    if (!more.ok) throw new Error(more.reason)
+    await operator.revoke({ identityId: r.id, keyId: r.keyId })
+    expect(await list(r.id)).toEqual([
+      { keyId: r.keyId, startup: STARTUP, createdAt: at, status: 'revoked' },
+      { keyId: more.keyId, startup: STARTUP, createdAt: at + MINUTE, status: 'active' },
+    ])
+  })
+
+  it('agrees with verify at every stage', async () => {
+    const [r, owned] = [await register({ claimWithinSeconds: 60 }), await register({ claimWithinSeconds: 60 })]
+    const status = async (x = r) => (await list(x.id))[0].status
+    expect(await status()).toBe('active')
+    clock.forward(MINUTE)
+    expect(await status()).toBe('claim_required')
+    await claim(owned.claimToken)
+    clock.forward(30 * DAY)
+    expect(await status()).toBe('expired')
+    expect(await status(owned)).toBe('active')
+    await operator.freeze({ identityId: r.id })
+    expect(await status()).toBe('revoked')
+  })
+
+  it('finds the keys a thief made, so the operator can stop them', async () => {
+    const r = await register()
+    const child = await keys.issueKey({ key: r.key, startup: STARTUP })
+    if (!child.ok) throw new Error(child.reason)
+    for (const { keyId } of await list(r.id)) await operator.revoke({ identityId: r.id, keyId })
+    await purchases.applyPurchase(purchase(r.id))
+    expect(await check(child.key)).toEqual(no('revoked'))
+  })
+
+  it('does not know other identities', async () => {
+    for (const id of ['x', 'ab'.repeat(16), undefined as never]) expect(await operator.listKeys({ identityId: id })).toEqual({ ok: false, reason: 'unknown' })
   })
 })
 
@@ -215,13 +330,17 @@ describe('applyPurchase', () => {
     clock.forward(2 * DAY)
     expect(await check(r.key)).toEqual({ valid: true, id: r.id, keyId: r.keyId, level: 'key', expiresAt: event.expiresAt })
     clock.forward(363 * DAY)
+    expect(await check(r.key)).toEqual(lapsed(r))
+    clock.forward(30 * DAY - 1)
+    expect(await check(r.key)).toEqual(lapsed(r))
+    clock.forward(1)
     expect(await check(r.key)).toEqual(no('expired'))
   })
 
   it('brings back a key that ended inside the claim window', async () => {
     const r = await register({ claimWithinSeconds: 60 })
     clock.forward(HOUR)
-    expect(await check(r.key)).toEqual(no('claim_required'))
+    expect(await check(r.key)).toEqual(lapsed(r))
     await purchases.applyPurchase(purchase(r.id))
     expect(await check(r.key)).toMatchObject({ valid: true })
   })
@@ -234,16 +353,17 @@ describe('applyPurchase', () => {
     clock.forward(MINUTE)
     expect(await check(r.key)).toMatchObject({ valid: true })
     expect(await check(same.key)).toMatchObject({ valid: true })
-    expect(await check(stranger.key)).toEqual(no('claim_required'))
+    expect(await check(stranger.key)).toEqual(lapsed(stranger))
   })
 
-  it('at another startup gives the key no time here, but keeps the identity claimable', async () => {
-    const r = await register({ claimWithinSeconds: 60 })
-    await purchases.applyPurchase(purchase(r.id, { startup: OTHER }))
-    clock.forward(200 * DAY)
-    expect(await check(r.key)).toEqual(no('claim_required'))
-    expect((await claim(r.claimToken)).status).toBe(200)
-    expect(await check(r.key)).toMatchObject({ valid: true, id: r.id, level: 'account' })
+  it('for a startup where the identity has no key is refused and not recorded, so it can be corrected', async () => {
+    const r = await register()
+    const event = purchase(r.id)
+    expect(await purchases.applyPurchase({ ...event, startup: OTHER })).toEqual({ ok: false, reason: 'no_key_at_startup' })
+    expect(await purchases.applyPurchase({ ...event, identityId: 'ab'.repeat(16) })).toEqual({ ok: false, reason: 'unknown' })
+    expect(await check(r.key)).toMatchObject({ expiresAt: r.expiresAt })
+    expect(await listDurableObjectIds(env.FIRST)).toHaveLength(0)
+    expect(await purchases.applyPurchase(event)).toEqual({ ok: true, expiresAt: event.expiresAt })
   })
 
   it('never shortens, in any order', async () => {
@@ -267,10 +387,11 @@ describe('applyPurchase', () => {
     const event = purchase(r.id)
     await purchases.applyPurchase(event)
     const changes = [
-      { identityId: other.id }, { startup: OTHER }, { purchaseId: 'pur-2' }, { offer: 'month' }, { revision: 2 }, { revision: '1' },
+      { identityId: other.id }, { purchaseId: 'pur-2' }, { offer: 'month' }, { revision: 2 }, { revision: '1' },
       { purchasedAt: event.purchasedAt - 1 }, { expiresAt: event.expiresAt + 1 },
     ]
     for (const change of changes) expect(await purchases.applyPurchase({ ...event, ...change })).toEqual({ ok: false, reason: 'event_conflict' })
+    expect(await purchases.applyPurchase({ ...event, startup: OTHER })).toEqual({ ok: false, reason: 'no_key_at_startup' })
     expect(await check(r.key)).toMatchObject({ expiresAt: event.expiresAt })
     expect(await check(other.key)).toMatchObject({ expiresAt: other.expiresAt })
   })
@@ -286,7 +407,7 @@ describe('applyPurchase', () => {
   it('killed after the event is recorded: the retry applies it', async () => {
     const r = await register({ claimWithinSeconds: 60 })
     const event = purchase(r.id)
-    await expect(entrypoint({ IDENTITIES: failing('IDENTITIES', 'purchase') }, IdentityPurchases).applyPurchase(event)).rejects.toThrow('killed')
+    await expect(entrypoint({ IDENTITIES: failing('IDENTITIES', 'purchase') }, IdentityPurchases).applyPurchase(event)).rejects.toThrow('identity_unavailable')
     expect(await purchases.applyPurchase(event)).toEqual({ ok: true, expiresAt: event.expiresAt })
   })
 
@@ -296,11 +417,69 @@ describe('applyPurchase', () => {
     for (const env of ['live', 'production', '', undefined as never]) expect(await purchases.applyPurchase({ ...event, env })).toEqual({ ok: false, reason: 'wrong_env' })
     const bad = [
       { eventId: '' }, { purchaseId: undefined }, { offer: 3 }, { revision: null }, { startup: 'x' }, { identityId: 'x' },
-      { expiresAt: event.purchasedAt }, { expiresAt: Math.floor(event.expiresAt / 1000) }, { expiresAt: Infinity }, { expiresAt: new Date(event.expiresAt).toISOString() },
+      { expiresAt: event.purchasedAt }, { expiresAt: event.expiresAt * 1000 }, { expiresAt: event.expiresAt * 1e6 }, { expiresAt: 1e300 },
+      { purchasedAt: event.purchasedAt * 1000, expiresAt: event.expiresAt * 1000 }, { purchasedAt: event.purchasedAt * 1e6, expiresAt: event.expiresAt * 1e6 },
+      { purchasedAt: 1e300, expiresAt: 2e300 }, { purchasedAt: Math.floor(event.purchasedAt / 1000) }, { expiresAt: Math.floor(event.expiresAt / 1000) }, { expiresAt: Infinity }, { expiresAt: new Date(event.expiresAt).toISOString() },
     ]
     for (const change of bad) expect(await purchases.applyPurchase({ ...event, ...change } as never)).toEqual({ ok: false, reason: 'event_invalid' })
     expect(await check(r.key)).toMatchObject({ expiresAt: r.expiresAt })
     expect(await purchases.applyPurchase(event)).toMatchObject({ ok: true })
+  })
+})
+
+describe('purchase times', () => {
+  it('may span 10 years and no more', async () => {
+    const r = await register()
+    const purchasedAt = Date.now()
+    const tenYears = new Date(purchasedAt).setUTCFullYear(new Date(purchasedAt).getUTCFullYear() + 10)
+    expect(await purchases.applyPurchase(purchase(r.id, { purchasedAt, expiresAt: purchasedAt + 3653 * DAY + 1 }))).toEqual({ ok: false, reason: 'event_invalid' })
+    expect(await purchases.applyPurchase(purchase(r.id, { purchasedAt, expiresAt: tenYears }))).toEqual({ ok: true, expiresAt: tenYears })
+  })
+
+  it('may be at most 5 minutes ahead of our clock, and as late as needed', async () => {
+    const r = await register()
+    const at = (ms: number) => purchase(r.id, { purchasedAt: Date.now() + ms })
+    expect(await purchases.applyPurchase(at(5 * MINUTE + 1))).toEqual({ ok: false, reason: 'event_invalid' })
+    expect(await purchases.applyPurchase(at(5 * MINUTE))).toMatchObject({ ok: true })
+    expect(await purchases.applyPurchase(at(-20 * DAY))).toMatchObject({ ok: true })
+  })
+})
+
+describe('claim_required at checkout', () => {
+  it('names the identity, so the purchase reaches it and the same key works again', async () => {
+    const r = await register({ claimWithinSeconds: 60 })
+    clock.forward(2 * DAY)
+    const proof = await check(r.key)
+    if (proof.valid || proof.reason !== 'claim_required') throw new Error('wrong answer')
+    expect(proof).toEqual(lapsed(r))
+    expect(await purchases.applyPurchase(purchase(proof.id))).toMatchObject({ ok: true })
+    expect(await check(r.key)).toMatchObject({ valid: true, id: r.id, keyId: r.keyId })
+  })
+
+  it('no other refusal names anybody', async () => {
+    const [r, revoked] = [await register(), await register()]
+    await operator.revoke({ identityId: revoked.id, keyId: revoked.keyId })
+    for (const answer of [await check(r.key, OTHER), await check(revoked.key), await check('x')]) expect(Object.keys(answer).sort()).toEqual(['reason', 'valid'])
+    clock.forward(30 * DAY)
+    expect(await check(r.key)).toEqual(no('expired'))
+  })
+})
+
+describe('everything at once', () => {
+  it.each([0, 1, 2, 3, 4, 5])('a revoked key and a frozen identity stay so (order %i)', async (n) => {
+    const call = input()
+    const r = await register(call)
+    const kill = n % 2 ? () => operator.freeze({ identityId: r.id }) : () => operator.revoke({ identityId: r.id, keyId: r.keyId })
+    const calls: Array<() => Promise<unknown>> = [
+      () => check(r.key), () => purchases.applyPurchase(purchase(r.id)), () => claim(r.claimToken), () => keys.issueKey({ key: r.key, startup: STARTUP }),
+      () => keys.bindClaim({ key: r.key, startup: STARTUP, repo: 'alice/app' }), kill,
+    ]
+    await Promise.all([...calls.slice(n), ...calls.slice(0, n)].map((f) => f()))
+    expect(await check(r.key)).toEqual(no('revoked'))
+    await purchases.applyPurchase(purchase(r.id))
+    await claim(r.claimToken)
+    expect(await check(r.key)).toEqual(no('revoked'))
+    expect(await keys.register(call)).toEqual({ ok: false, reason: 'request_used' })
   })
 })
 
@@ -318,13 +497,16 @@ describe('the sweep', () => {
     expect(await check(r.key)).toEqual(no('unknown'))
   })
 
-  it('keeps a paid identity until what it bought has ended', async () => {
+  it('keeps a paid identity until its claim window has ended too', async () => {
     const r = await register()
     await purchases.applyPurchase(purchase(r.id))
     clock.forward(60 * DAY)
     await sweep(r.id)
     expect(await check(r.key)).toMatchObject({ valid: true })
     clock.forward(305 * DAY)
+    await sweep(r.id)
+    expect(await check(r.key)).toEqual(lapsed(r))
+    clock.forward(30 * DAY)
     await sweep(r.id)
     expect(await check(r.key)).toEqual(no('expired'))
     clock.forward(30 * DAY - 1)

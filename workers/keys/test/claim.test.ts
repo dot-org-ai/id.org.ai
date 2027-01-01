@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { fetchMock, SELF } from 'cloudflare:test'
-import { ALICE, APP, check, claim, claimRequest, clock, DAY, entrypoint, env, FORK, githubToken, HOUR, ISSUER, jwks, keys, MALLORY, OTHER, purchase, purchases, operator, register, STARTUP, type Push } from './helpers'
+import { fetchMock, runInDurableObject, SELF } from 'cloudflare:test'
+import * as jose from 'jose'
+import type { GitHubClaim } from '../../../src/sdk/claim/policy'
+import { handleClaim } from '../claim'
+import { sha256 } from '../codec'
+import type { IdentityObject } from '../identity'
+import { ALICE, APP, check, claim, claimRequest, clock, DAY, entrypoint, env, FORK, githubToken, HOUR, ISSUER, jwks, keys, lapsed, MALLORY, OTHER, purchase, purchases, operator, register, STARTUP, type Push, type Registered } from './helpers'
 
 beforeEach(() => void clock.start())
 afterEach(() => void clock.stop())
@@ -10,7 +15,7 @@ describe('a claim', () => {
   it('keeps the id and the key, adds the owner and removes the expiry', async () => {
     const r = await register({ claimWithinSeconds: 3600 })
     clock.forward(2 * HOUR)
-    expect(await check(r.key)).toEqual({ valid: false, reason: 'claim_required' })
+    expect(await check(r.key)).toEqual(lapsed(r))
     expect(await claim(r.claimToken)).toEqual({ status: 200, body: { ok: true, status: 'claimed', id: r.id } })
     const after = await check(r.key)
     expect(after).toEqual({ valid: true, id: r.id, keyId: r.keyId, level: 'account', owner: expect.stringMatching(/^[0-9a-f]{32}$/) })
@@ -48,7 +53,7 @@ describe('a claim', () => {
     }
     expect(await check(r.key)).toMatchObject({ valid: true, level: 'key', expiresAt: r.expiresAt })
     clock.forward(HOUR)
-    expect(await check(r.key)).toEqual({ valid: false, reason: 'claim_required' })
+    expect(await check(r.key)).toEqual(lapsed(r))
     await claim(r.claimToken)
     expect(await check(r.key)).toMatchObject({ valid: true, level: 'account' })
   })
@@ -72,16 +77,31 @@ describe('a claim', () => {
     expect((await claim(r.claimToken, { branch: 'main' })).body).toMatchObject({ status: 'pending' })
     expect(await keys.bindClaim({ key: r.key, startup: STARTUP, repo: 'mallory/fork' })).toEqual({ ok: false, reason: 'claim_bound' })
     expect((await claim(r.claimToken, { branch: 'trunk' })).body).toMatchObject({ status: 'claimed' })
-    for (const bad of [{ repo: '../x' }, { repo: undefined as never }, { repo: 'a/b', defaultBranch: 'a b' }]) {
-      expect(await keys.bindClaim({ key: r.key, startup: STARTUP, ...bad })).toEqual({ ok: false, reason: 'request_invalid' })
+    for (const [field, bad] of [['repo', { repo: '../x' }], ['repo', { repo: undefined as never }], ['defaultBranch', { repo: 'a/b', defaultBranch: 'a b' }]] as const) {
+      expect(await keys.bindClaim({ key: r.key, startup: STARTUP, ...bad })).toEqual({ ok: false, reason: 'request_invalid', field })
     }
+  })
+
+  it('pending in a repository whose default branch is trunk: the same repository can still say so', async () => {
+    const r = await register()
+    const bind = (repo: string, defaultBranch?: string, key = r.key) => keys.bindClaim({ key, startup: STARTUP, repo, defaultBranch })
+    expect((await claim(r.claimToken, { branch: 'trunk' })).body).toMatchObject({ status: 'pending' })
+    expect(await bind('mallory/fork', 'trunk')).toEqual({ ok: false, reason: 'claim_bound' })
+    expect(await bind('alice/app', 'trunk', r.id)).toEqual({ ok: false, reason: 'unknown' })
+    expect(await bind('Alice/App', 'trunk')).toEqual({ ok: true })
+    expect(await bind('alice/app')).toEqual({ ok: true }) // keeps the branch
+    // Still bound to the repository's own ids, not only to its name.
+    expect((await claim(r.claimToken, { branch: 'trunk', claims: { repository_id: '2' } })).body).toEqual({ ok: false, reason: 'other_repository' })
+    expect((await claim(r.claimToken, { branch: 'main' })).body).toMatchObject({ status: 'pending' })
+    expect((await claim(r.claimToken, { branch: 'trunk' })).body).toMatchObject({ status: 'claimed' })
+    expect(await bind('alice/app', 'main')).toEqual({ ok: false, reason: 'claim_bound' })
   })
 
   it('can be bound with a key whose time is over, but not with a revoked, misplaced or expired one', async () => {
     const [r, revoked] = [await register({ claimWithinSeconds: 60 }), await register()]
     const bind = (key: string, startup = STARTUP) => keys.bindClaim({ key, startup, repo: 'alice/app' })
     clock.forward(HOUR)
-    expect(await check(r.key)).toEqual({ valid: false, reason: 'claim_required' })
+    expect(await check(r.key)).toEqual(lapsed(r))
     expect(await bind(r.key, OTHER)).toEqual({ ok: false, reason: 'wrong_startup' })
     expect(await bind(r.key)).toEqual({ ok: true })
     expect((await claim(r.claimToken, { claims: { ...FORK, ...MALLORY } })).status).toBe(403)
@@ -124,6 +144,38 @@ describe('a claim', () => {
     expect((await claim(r.claimToken, { claims: loser })).status).toBe(409)
   })
 
+  it.each<[string, string | undefined, string, (o: IdentityObject, r: Registered, github: GitHubClaim, hash: string) => unknown]>([
+    ['a freeze', 'frozen', 'revoked', (o) => o.freeze()],
+    ['a revoke', undefined, 'revoked', (o, r) => o.revoke(r.keyId)],
+    ['a purchase', undefined, 'account', (o) => o.purchase(STARTUP, Date.now() + 365 * DAY)],
+    ['the claim of another person', 'already_claimed', 'account', (o, _, github, hash) => o.claim(hash, { ...github, githubUserId: '777' })],
+  ])('that waits for the owner id while %s lands', async (_, refused, then, land) => {
+    const r = await register()
+    const github = { githubUserId: '501', githubUsername: 'alice', repo: 'alice/app', repositoryId: '1001', repositoryOwnerId: '501', branch: 'main', eventName: 'push' }
+    const hash = await sha256(r.claimToken)
+    const result = await runInDurableObject(env.IDENTITIES.getByName(r.id), async (object) => {
+      const holder = object as unknown as { env: unknown }
+      const real = holder.env
+      let landed = false
+      const value = async (proposed: string) => {
+        if (!landed) {
+          landed = true
+          await land(object, r, github, hash)
+        }
+        return proposed
+      }
+      holder.env = { ...env, FIRST: { getByName: () => ({ value }) } }
+      try {
+        return await object.claim(hash, github)
+      } finally {
+        holder.env = real
+      }
+    })
+    expect(result).toMatchObject(refused ? { ok: false, reason: refused } : { ok: true, status: 'claimed' })
+    const after = await check(r.key)
+    expect(after.valid ? after.level : after.reason).toBe(then)
+  })
+
   it('by two repositories at the same moment: only one is accepted', async () => {
     const r = await register()
     const results = await Promise.all([claim(r.claimToken), claim(r.claimToken, { claims: { ...FORK, ...MALLORY } })])
@@ -148,23 +200,25 @@ describe('a claim', () => {
     expect(await check(r.key)).toEqual({ valid: true, id: r.id, keyId: r.keyId, level: 'account', owner: expect.any(String) })
   })
 
-  it('is possible until the last purchase ends, and no longer', async () => {
+  it('is possible until 30 days after the last purchase ends, and no longer', async () => {
     const [r, late] = [await register(), await register()]
     for (const x of [r, late]) {
       await purchases.applyPurchase(purchase(x.id))
       await purchases.applyPurchase(purchase(x.id, { expiresAt: Date.now() + 40 * DAY }))
     }
-    clock.forward(365 * DAY - 1000)
+    clock.forward(365 * DAY)
+    expect(await check(late.key)).toEqual(lapsed(late))
+    clock.forward(30 * DAY - 1000)
     expect((await claim(r.claimToken)).status).toBe(200)
     clock.forward(1000)
     expect((await claim(late.claimToken)).body).toEqual({ ok: false, reason: 'expired' })
   })
 
-  it('a purchase that ends within the 30 days does not shorten them', async () => {
+  it('a short purchase also gives 30 days after it ends', async () => {
     const r = await register({ claimWithinSeconds: 60 })
     await purchases.applyPurchase(purchase(r.id, { expiresAt: Date.now() + 5 * DAY }))
-    clock.forward(20 * DAY)
-    expect(await check(r.key)).toEqual({ valid: false, reason: 'claim_required' })
+    clock.forward(35 * DAY - 1000)
+    expect(await check(r.key)).toEqual(lapsed(r))
     expect((await claim(r.claimToken)).status).toBe(200)
   })
 
@@ -183,6 +237,7 @@ describe('the GitHub token', () => {
     ['for the production audience', { audience: 'id.org.ai' }, 401, 'github_token_invalid'],
     ['from another issuer', { issuer: 'https://evil.example' }, 401, 'github_token_invalid'],
     ['that has ended', { expires: Date.now() - HOUR }, 401, 'github_token_invalid'],
+    ['that never ends', { expires: null }, 401, 'github_token_invalid'],
     ['signed by somebody else', { forged: true }, 401, 'github_token_invalid'],
     ['without a user id', claims({ actor_id: undefined }), 401, 'github_token_incomplete'],
     ['without a repository id', claims({ repository_id: undefined }), 401, 'github_token_incomplete'],
@@ -200,6 +255,24 @@ describe('the GitHub token', () => {
   it('may come from workflow_dispatch', async () => {
     const r = await register()
     expect((await claim(r.claimToken, claims({ event_name: 'workflow_dispatch' }))).status).toBe(200)
+  })
+
+  it.each<[string, (text: string) => BodyInit]>([
+    ['with its length', (text) => text],
+    ['in pieces, without a length', (text) => new Response(text).body!.pipeThrough(new TransformStream())],
+  ])('with a body over 16 KB is refused, sent %s', async (_, send) => {
+    const r = await register()
+    const post = async (size: number) => {
+      const bare = JSON.stringify({ claimToken: r.claimToken, pad: '' })
+      const body = send(JSON.stringify({ claimToken: r.claimToken, pad: 'x'.repeat(size - bare.length) }))
+      const request = new Request(`${ISSUER}/api/claim`, { method: 'POST', headers: { authorization: `Bearer ${await githubToken()}` }, body })
+      return handleClaim(request, env, jose.createLocalJWKSet(await jwks()))
+    }
+    const big = await post(16 * 1024 + 1)
+    expect([big.status, await big.json()]).toEqual([413, { ok: false, reason: 'body_too_large' }])
+    expect((await post(5_000_000)).status).toBe(413)
+    expect(await check(r.key)).toMatchObject({ level: 'key' })
+    expect((await post(16 * 1024)).status).toBe(200)
   })
 
   it('alone says who and where: the body cannot', async () => {
@@ -253,7 +326,6 @@ describe('the public address', () => {
   })
 
   it('does not run without an issuer address', async () => {
-    const { handleClaim } = await import('../claim')
     await expect(handleClaim(claimRequest(await githubToken(), {}), { ...env, ISSUER: '' })).rejects.toThrow('ISSUER is not set')
     expect(entrypoint({})).toBeDefined()
   })

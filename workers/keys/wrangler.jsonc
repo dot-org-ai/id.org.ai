@@ -19,6 +19,7 @@
     // Public address of this Worker, and the audience a GitHub token must name.
     "ISSUER": "https://test-identity-keys.dotdo.workers.dev",
     "IP_LIMIT_PER_HOUR": "10",
+    "IPV6_SITE_LIMIT_PER_HOUR": "30",
     "NETWORK_LIMIT_PER_HOUR": "100",
     "MAX_UNCLAIMED_PER_STARTUP": "1000",
     "MAX_UNCLAIMED": "5000"

@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { listDurableObjectIds, runInDurableObject } from 'cloudflare:test'
 import { ipBucket, sha256 } from '../codec'
-import { clock, claim, DAY, entrypoint, env, failing, freshIp, HOUR, input, keys, MINUTE, operator, OTHER, purchase, purchases, register, requestId, SECOND, STARTUP } from './helpers'
+import type { Reservation } from '../gate'
+import type { RegisterInput } from '../types'
+import { check, clock, claim, DAY, entrypoint, env, failing, freshIp, HOUR, input, keys, lapsed, MINUTE, operator, OTHER, purchase, purchases, register, requestId, SECOND, STARTUP, type Registered } from './helpers'
 
 beforeEach(() => void clock.start())
 afterEach(() => void clock.stop())
@@ -33,21 +35,21 @@ describe('register', () => {
   })
 
   it.each([
-    ['a short request id', { requestId: 'x'.repeat(31) }],
-    ['no request id', { requestId: undefined as unknown as string }],
-    ['a huge request id', { requestId: 'x'.repeat(513) }],
-    ['a startup that is not a URL', { startup: 'lei' }],
-    ['a script URL', { startup: 'javascript:alert(1)' }],
-    ['no time', { claimWithinSeconds: 0 }],
-    ['a fraction', { claimWithinSeconds: 1.5 }],
-    ['not a number', { claimWithinSeconds: NaN }],
-    ['more than the claim window', { claimWithinSeconds: 30 * 86400 + 1 }],
-    ['no address', { ip: '' }],
-    ['a bad address', { ip: '999.1.1.1' }],
-    ['an address with a path', { ip: '::1]/x' }],
-    ['an empty network', { network: '' }],
-  ])('refuses %s', async (_, over) => {
-    expect(await keys.register(input(over))).toEqual({ ok: false, reason: 'request_invalid' })
+    ['a short request id', { requestId: 'x'.repeat(31) }, 'requestId'],
+    ['no request id', { requestId: undefined as unknown as string }, 'requestId'],
+    ['a huge request id', { requestId: 'x'.repeat(513) }, 'requestId'],
+    ['a startup that is not a URL', { startup: 'lei' }, 'startup'],
+    ['a script URL', { startup: 'javascript:alert(1)' }, 'startup'],
+    ['no time', { claimWithinSeconds: 0 }, 'claimWithinSeconds'],
+    ['a fraction', { claimWithinSeconds: 1.5 }, 'claimWithinSeconds'],
+    ['not a number', { claimWithinSeconds: NaN }, 'claimWithinSeconds'],
+    ['more than the claim window', { claimWithinSeconds: 30 * 86400 + 1 }, 'claimWithinSeconds'],
+    ['no address', { ip: '' }, 'ip'],
+    ['a bad address', { ip: '999.1.1.1' }, 'ip'],
+    ['an address with a path', { ip: '::1]/x' }, 'ip'],
+    ['an empty network', { network: '' }, 'network'],
+  ])('refuses %s', async (_, over, field) => {
+    expect(await keys.register(input(over))).toEqual({ ok: false, reason: 'request_invalid', field })
     expect(await listDurableObjectIds(env.IDENTITIES)).toHaveLength(0)
   })
 
@@ -56,7 +58,11 @@ describe('register', () => {
   })
 
   it('refuses a call without an input', async () => {
-    expect(await keys.register(undefined as never)).toEqual({ ok: false, reason: 'request_invalid' })
+    expect(await keys.register(undefined as never)).toEqual({ ok: false, reason: 'request_invalid', field: 'startup' })
+  })
+
+  it('takes a null network as none', async () => {
+    for (let i = 0; i < 6; i++) await register({ network: null })
   })
 })
 
@@ -102,7 +108,7 @@ describe('the same request id again', () => {
 
   it.each<[string, (r: Awaited<ReturnType<typeof register>>) => Promise<unknown>]>([
     ['its key was verified', (r) => keys.verify({ key: r.key, startup: STARTUP })],
-    ['it has a purchase', (r) => purchases.applyPurchase(purchase(r.id))],
+    ['its key stopped itself', (r) => keys.revokeSelf({ key: r.key, startup: STARTUP })],
     ['its claim is pending', (r) => claim(r.claimToken, { branch: 'feature' })],
     ['it is claimed', (r) => claim(r.claimToken)],
     ['its claim is bound', (r) => keys.bindClaim({ key: r.key, startup: STARTUP, repo: 'alice/app' })],
@@ -173,23 +179,73 @@ describe('a process killed during register', () => {
   ])('%s: the same request id finishes it, once', async (_, broken) => {
     const call = input()
     const over = Object.fromEntries(Object.entries(broken).map(([name, make]) => [name, make()]))
-    await expect(entrypoint(over).register(call)).rejects.toThrow('killed')
+    await expect(entrypoint(over).register(call)).rejects.toThrow('identity_unavailable')
     const r = await register(call)
     expect(await live(r.key)).toBe(true)
     expect(await places()).toBe(1)
     expect(await listDurableObjectIds(env.IDENTITIES)).toHaveLength(1)
-    // The place is now held for the whole claim window.
-    clock.forward(29 * DAY)
+    // The place is now held for as long as the free key works.
+    clock.forward(DAY - 1)
+    await register()
+    expect(await places()).toBe(2)
+    clock.forward(1)
     await register()
     expect(await places()).toBe(2)
   })
 
   it('and never retried: the place comes back within 20 minutes', async () => {
-    for (let i = 0; i < 6; i++) await expect(entrypoint({ IDENTITIES: failing('IDENTITIES', 'enrol') }).register(input())).rejects.toThrow('killed')
+    for (let i = 0; i < 6; i++) await expect(entrypoint({ IDENTITIES: failing('IDENTITIES', 'enrol') }).register(input())).rejects.toThrow('identity_unavailable')
     expect(await keys.register(input())).toMatchObject({ ok: false, reason: 'capacity' })
     clock.forward(20 * MINUTE)
     await register()
     expect(await places()).toBe(1)
+  })
+})
+
+describe('a purchase while a registration is repeated', () => {
+  const buy = (id: string) => purchases.applyPurchase(purchase(id))
+  /** The repeat that finds a purchase between its two writes, and is then killed or not. */
+  const repeat = (call: RegisterInput, id: string, killed: boolean) => {
+    const gate = env.GATE.getByName('gate')
+    const confirm = async (...args: Parameters<typeof gate.confirm>) => {
+      await buy(id)
+      if (killed) throw new Error('killed')
+      return gate.confirm(...args)
+    }
+    const GATE = { getByName: () => ({ reserve: (r: Reservation) => gate.reserve(r), confirm }) }
+    return entrypoint({ GATE: GATE as never }).register(call)
+  }
+
+  it('the repeat still delivers a key, and it has the bought time', async () => {
+    const call = input()
+    const first = await register(call)
+    const again = await repeat(call, first.id, false)
+    if (!again.ok) throw new Error(again.reason)
+    expect(await check(again.key)).toMatchObject({ valid: true, id: first.id, expiresAt: Date.now() + 365 * DAY })
+  })
+
+  it.each([0, 11 * MINUTE, 20 * DAY])('a repeat killed there: the same request id still gets a key %i ms later', async (wait) => {
+    const call = input()
+    const first = await register(call)
+    const bought = Date.now() + 365 * DAY
+    await expect(repeat(call, first.id, true)).rejects.toThrow('identity_unavailable')
+    clock.forward(wait)
+    const again = await register(call)
+    expect(again).toMatchObject({ id: first.id, expiresAt: bought })
+    expect(await check(again.key)).toMatchObject({ valid: true, id: first.id, expiresAt: bought })
+    expect(await keys.register(call)).toEqual({ ok: false, reason: 'request_used' })
+    expect(await places()).toBe(0)
+  })
+
+  it('a key already shown to us is never replaced, so a buyer keeps the key it bought with', async () => {
+    const call = input({ claimWithinSeconds: 60 })
+    const r = await register(call)
+    clock.forward(MINUTE)
+    expect(await check(r.key)).toEqual(lapsed(r)) // checkout accepts this as proof
+    expect(await keys.register(call)).toEqual({ ok: false, reason: 'request_used' })
+    await buy(r.id)
+    expect(await keys.register(call)).toEqual({ ok: false, reason: 'request_used' })
+    expect(await check(r.key)).toMatchObject({ valid: true })
   })
 })
 
@@ -211,6 +267,12 @@ describe('limits', () => {
     for (const ip of ['2001:db8:1:2::1', '2001:DB8:1:2:ffff::', '2001:db8:1:2:3:4:5:6']) await register({ ip })
     expect(await keys.register(input({ ip: '2001:db8:1:2::99' }))).toMatchObject({ ok: false, reason: 'rate_limited' })
     await register({ ip: '2001:db8:1:3::1' })
+  })
+
+  it('counts an IPv6 /48 too, with a higher limit', async () => {
+    for (let i = 0; i < 4; i++) await register({ ip: `2001:db8:1:${i}::1` })
+    expect(await keys.register(input({ ip: '2001:db8:1:ffff::1' }))).toEqual({ ok: false, reason: 'rate_limited', retryAfterSeconds: 3600 })
+    await register({ ip: '2001:db8:2::1' })
   })
 
   it('counts a network across addresses, when it is given', async () => {
@@ -236,19 +298,36 @@ describe('limits', () => {
     expect(await listDurableObjectIds(env.IDENTITIES)).toHaveLength(8)
   })
 
-  it('frees a place on a claim, on a purchase, and when the claim window ends', async () => {
+  it.each<[string, (r: Registered) => Promise<unknown>]>([
+    ['a claim', (r) => claim(r.claimToken)],
+    ['a purchase', (r) => purchases.applyPurchase(purchase(r.id))],
+    ['a freeze', (r) => operator.freeze({ identityId: r.id })],
+    ['a revoke of its last key', (r) => operator.revoke({ identityId: r.id, keyId: r.keyId })],
+    ['its last key stopping itself', (r) => keys.revokeSelf({ key: r.key, startup: STARTUP })],
+  ])('frees a place on %s', async (_, free) => {
     const all = []
     for (let i = 0; i < 6; i++) all.push(await register())
-    const full = { ok: false, reason: 'capacity' }
-    expect(await keys.register(input())).toMatchObject(full)
-    await claim(all[0].claimToken)
+    expect(await keys.register(input())).toMatchObject({ ok: false, reason: 'capacity' })
+    await free(all[0])
     await register()
-    expect(await keys.register(input())).toMatchObject(full)
-    await purchases.applyPurchase(purchase(all[1].id))
+    expect(await keys.register(input())).toMatchObject({ ok: false, reason: 'capacity' })
+  })
+
+  it('frees a place when the free key ends, not at the end of the claim window', async () => {
+    const all = []
+    for (let i = 0; i < 6; i++) all.push(await register({ claimWithinSeconds: 3600 }))
+    clock.forward(HOUR - 1)
+    expect(await keys.register(input())).toEqual({ ok: false, reason: 'capacity', retryAfterSeconds: 1 })
+    clock.forward(1)
     await register()
-    expect(await keys.register(input())).toMatchObject(full)
-    clock.forward(30 * DAY)
-    await register()
+    expect(await places()).toBe(1)
+    expect(await check(all[0].key)).toEqual(lapsed(all[0]))
+  })
+
+  it('a revoke that leaves a live key frees nothing', async () => {
+    const r = await register()
+    await keys.issueKey({ key: r.key, startup: STARTUP })
+    await operator.revoke({ identityId: r.id, keyId: r.keyId })
     expect(await places()).toBe(1)
   })
 
@@ -260,8 +339,8 @@ describe('limits', () => {
   })
 
   it('fails closed when a limit or the environment is not configured', async () => {
-    await expect(entrypoint({ ENV: undefined as never }).register(input())).rejects.toThrow('ENV is not set')
-    await expect(entrypoint({ ENV: undefined as never }).verify({ key: 'x', startup: STARTUP })).rejects.toThrow('ENV is not set')
+    await expect(entrypoint({ ENV: undefined as never }).register(input())).rejects.toThrow('identity_unavailable')
+    await expect(entrypoint({ ENV: undefined as never }).verify({ key: 'x', startup: STARTUP })).rejects.toThrow('identity_unavailable')
     await runInDurableObject(env.GATE.getByName('gate'), (gate) => {
       const broken = gate as unknown as { env: Record<string, unknown>; reserve: (r: unknown) => unknown }
       const real = broken.env
@@ -291,8 +370,8 @@ describe('the operator stop', () => {
   })
 
   it('refuses an unclear order', async () => {
-    expect(await operator.setRegistrationStop({ stopped: 'no' as never })).toEqual({ ok: false, reason: 'request_invalid' })
-    expect(await operator.setRegistrationStop({ startup: 'lei', stopped: true })).toEqual({ ok: false, reason: 'request_invalid' })
+    expect(await operator.setRegistrationStop({ stopped: 'no' as never })).toEqual({ ok: false, reason: 'request_invalid', field: 'stopped' })
+    expect(await operator.setRegistrationStop({ startup: 'lei', stopped: true })).toEqual({ ok: false, reason: 'request_invalid', field: 'startup' })
     await register()
   })
 })

@@ -6,17 +6,21 @@
 import { DurableObject } from 'cloudflare:workers'
 import { isClaimedBranch, matchClaimBinding, type ClaimBinding, type GitHubClaim } from '../../src/sdk/claim/policy'
 import { CLAIM_WINDOW_MS, randomHex, sameHash } from './codec'
-import type { BindResult, ChangeResult, ClaimResult, Env, KeyRefusal, PurchaseResult, Refused, VerifyResult } from './types'
+import type { Env } from './env'
+import type { BindResult, ChangeResult, ClaimResult, KeyRefusal, ListKeysResult, PurchaseResult, Refused, RevokeSelfResult, VerifyResult } from './types'
 
 /** After its claim window, an unclaimed identity still answers `expired` for this long. Then it is deleted. */
 const KEEP_MS = 30 * 24 * 60 * 60 * 1000
-/** Keys one identity can ever have, revoked ones included: the record stays small. */
-export const MAX_KEYS = 100
+/** Live keys one identity can have. */
+export const MAX_LIVE_KEYS = 100
+/** Keys we remember, revoked ones included. Past that the oldest revoked one is forgotten and answers `unknown`. */
+export const MAX_KEY_RECORDS = 1000
 
 interface StoredKey {
   id: string
   hash: string
   startup: string
+  createdAt: number
   revoked?: true
 }
 
@@ -24,11 +28,13 @@ interface IdentityRecord {
   id: string
   /** 30 days after registration. A purchase can move the real end later: see `#claimUntil`. */
   claimBy: number
+  /** When the last purchase ends. */
+  paidUntil?: number
   claimHash: string
   keys: StoredKey[]
   /** Until when unclaimed keys work, by startup. */
   access: Record<string, number>
-  /** True from the first successful check or change. A used registration is never replaced. */
+  /** True once the agent has shown its key, or a claim or the operator has acted. The key is then never replaced. */
   used: boolean
   frozen?: true
   binding?: ClaimBinding
@@ -44,24 +50,33 @@ export interface Enrolment {
   keyId: string
   keyHash: string
   claimHash: string
+  /** More than 10 minutes after the first request. */
+  late: boolean
 }
 
 export class IdentityObject extends DurableObject<Env> {
-  /** Create the identity, or replace the key and claim token of one that was never used. */
-  async enrol(e: Enrolment): Promise<{ ok: true; expiresAt: number; claimBy: number } | Refused<'request_used'>> {
-    if (this.#load()?.used) return { ok: false, reason: 'request_used' }
+  /**
+   * Create the identity, or replace the key and claim token of one whose key
+   * nobody has shown yet. A purchase does not end that: what was bought is kept,
+   * and the holder of the request id can fetch a key for it at any later time,
+   * so a lost reply never leaves a paid identity without a key.
+   */
+  async enrol(e: Enrolment): Promise<{ ok: true; expiresAt: number } | Refused<'request_used'>> {
+    const before = this.#load()
+    if (before?.used || (e.late && !before?.paidUntil)) return { ok: false, reason: 'request_used' }
     const claimBy = e.at + CLAIM_WINDOW_MS
     const expiresAt = e.at + e.claimWithinSeconds * 1000
     this.ctx.storage.kv.put<IdentityRecord>('identity', {
       id: e.id,
       claimBy,
-      claimHash: e.claimHash,
-      keys: [{ id: e.keyId, hash: e.keyHash, startup: e.startup }],
       access: { [e.startup]: expiresAt },
       used: false,
+      ...before,
+      claimHash: e.claimHash,
+      keys: [{ id: e.keyId, hash: e.keyHash, startup: e.startup, createdAt: Date.now() }],
     })
-    await this.ctx.storage.setAlarm(claimBy + KEEP_MS)
-    return { ok: true, expiresAt, claimBy }
+    if (!before) await this.ctx.storage.setAlarm(claimBy + KEEP_MS)
+    return { ok: true, expiresAt: before?.access[e.startup] ?? expiresAt }
   }
 
   verify(keyHash: string, startup: unknown): VerifyResult {
@@ -71,10 +86,12 @@ export class IdentityObject extends DurableObject<Env> {
     if (key.startup !== startup) return { valid: false, reason: 'wrong_startup' }
     if (key.revoked || record.frozen) return { valid: false, reason: 'revoked' }
     const expiresAt = record.access[key.startup]
-    if (!record.owner && expiresAt <= Date.now()) return { valid: false, reason: this.#lapsed(record) }
+    const over = !record.owner && expiresAt <= Date.now()
+    if (over && this.#lapsed(record) === 'expired') return { valid: false, reason: 'expired' }
     if (!record.used) this.#save(record)
-    const who = { valid: true as const, id: record.id, keyId: key.id }
-    return record.owner ? { ...who, level: 'account', owner: record.owner.id } : { ...who, level: 'key', expiresAt }
+    const who = { id: record.id, keyId: key.id }
+    if (over) return { valid: false, reason: 'claim_required', ...who }
+    return record.owner ? { valid: true, ...who, level: 'account', owner: record.owner.id } : { valid: true, ...who, level: 'key', expiresAt }
   }
 
   /** Another key for the holder of a valid one, at the same startup and with the same expiry. */
@@ -82,19 +99,38 @@ export class IdentityObject extends DurableObject<Env> {
     const proof = this.verify(proofHash, startup)
     if (!proof.valid) return { ok: false, reason: proof.reason }
     const record = this.#load()!
-    if (record.keys.length >= MAX_KEYS) return { ok: false, reason: 'too_many_keys' }
-    record.keys.push({ id: keyId, hash: keyHash, startup })
+    if (record.keys.filter((k) => !k.revoked).length >= MAX_LIVE_KEYS) return { ok: false, reason: 'too_many_keys' }
+    if (record.keys.length >= MAX_KEY_RECORDS) record.keys.splice(record.keys.findIndex((k) => k.revoked), 1)
+    record.keys.push({ id: keyId, hash: keyHash, startup, createdAt: Date.now() })
     this.#save(record)
     return proof.level === 'account' ? { ok: true } : { ok: true, expiresAt: proof.expiresAt }
   }
 
-  revoke(keyId: string): ChangeResult {
+  /** `idle` means no live key is left. */
+  revoke(keyId: string): { ok: true; idle: boolean } | Refused<'unknown'> {
     const record = this.#load()
     const key = record?.keys.find((k) => k.id === keyId)
     if (!record || !key) return { ok: false, reason: 'unknown' }
     key.revoked = true
     this.#save(record)
-    return { ok: true }
+    return { ok: true, idle: record.keys.every((k) => k.revoked) }
+  }
+
+  /** Stops the key presented, whatever its state, so a repeat after a lost reply succeeds too. */
+  revokeSelf(keyHash: string, startup: string): { ok: true; idle: boolean } | Exclude<RevokeSelfResult, { ok: true }> {
+    const key = this.#load()?.keys.find((k) => sameHash(k.hash, keyHash))
+    if (!key) return { ok: false, reason: 'unknown' }
+    return key.startup === startup ? this.revoke(key.id) : { ok: false, reason: 'wrong_startup' }
+  }
+
+  list(): ListKeysResult {
+    const record = this.#load()
+    if (!record) return { ok: false, reason: 'unknown' }
+    const status = (key: StoredKey) => {
+      if (key.revoked || record.frozen) return 'revoked'
+      return record.owner || record.access[key.startup] > Date.now() ? 'active' : this.#lapsed(record)
+    }
+    return { ok: true, keys: record.keys.map((k) => ({ keyId: k.id, startup: k.startup, createdAt: k.createdAt, status: status(k) })) }
   }
 
   freeze(): ChangeResult {
@@ -105,25 +141,36 @@ export class IdentityObject extends DurableObject<Env> {
     return { ok: true }
   }
 
-  /** Later expiry wins, so repeats and events out of order are harmless. Revoked and frozen keys stay so. */
-  purchase(startup: string, expiresAt: number): PurchaseResult {
+  /** Why this identity cannot buy at the startup, or null. A revoked key counts: what was paid is kept. */
+  purchaseRefusal(startup: string): Exclude<PurchaseResult, { ok: true }> | null {
     const record = this.#load()
     if (!record) return { ok: false, reason: 'unknown' }
-    record.access[startup] = Math.max(record.access[startup] ?? 0, expiresAt)
-    this.#save(record)
+    return record.access[startup] === undefined ? { ok: false, reason: 'no_key_at_startup' } : null
+  }
+
+  /** Later expiry wins, so repeats and events out of order are harmless. Revoked and frozen keys stay so. */
+  purchase(startup: string, expiresAt: number): PurchaseResult {
+    const refused = this.purchaseRefusal(startup)
+    if (refused) return refused
+    const record = this.#load()!
+    record.access[startup] = Math.max(record.access[startup], expiresAt)
+    record.paidUntil = Math.max(record.paidUntil ?? 0, expiresAt)
+    this.ctx.storage.kv.put('identity', record) // not `used`: see `enrol`
     return { ok: true, expiresAt: record.access[startup] }
   }
 
   /**
    * Name the repository, and its default branch, before the claim token is
-   * published. A key whose time is over is proof enough while a claim is possible.
+   * published. While the claim is pending, the same repository can still name its
+   * default branch. A key whose time is over is proof enough while a claim is possible.
    */
   bind(proofHash: string, startup: string, repo: string, defaultBranch?: string): BindResult {
     const proof = this.verify(proofHash, startup)
     if (!proof.valid && proof.reason !== 'claim_required') return { ok: false, reason: proof.reason }
     const record = this.#load()!
-    if (record.owner || record.binding?.repositoryId) return { ok: false, reason: 'claim_bound' }
-    record.binding = { repo, defaultBranch, preBound: true, boundAt: Date.now() }
+    const pending = record.binding?.repositoryId ? record.binding : undefined
+    if (record.owner || (pending && pending.repo.toLowerCase() !== repo.toLowerCase())) return { ok: false, reason: 'claim_bound' }
+    record.binding = pending ? { ...pending, defaultBranch: defaultBranch ?? pending.defaultBranch } : { repo, defaultBranch, preBound: true, boundAt: Date.now() }
     this.#save(record)
     return { ok: true }
   }
@@ -171,9 +218,9 @@ export class IdentityObject extends DurableObject<Env> {
     else await this.ctx.storage.deleteAll()
   }
 
-  /** Free time ends inside the 30 days, so any later expiry was bought. What is paid for stays claimable. */
+  /** 30 days after registration, or 30 days after the last purchase ends if that is later. */
   #claimUntil(record: IdentityRecord): number {
-    return Math.max(record.claimBy, ...Object.values(record.access))
+    return Math.max(record.claimBy, (record.paidUntil ?? 0) + CLAIM_WINDOW_MS)
   }
 
   #lapsed(record: IdentityRecord): 'claim_required' | 'expired' {

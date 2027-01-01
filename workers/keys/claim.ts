@@ -7,12 +7,16 @@
 import * as jose from 'jose'
 import { isClaimEvent, missingGitHubOIDCClaims, parseGitHubOIDC } from '../../src/sdk/claim/policy'
 import { envName, identityIn, sha256 } from './codec'
-import type { ClaimResult, Env } from './types'
+import type { Env } from './env'
+import type { ClaimResult } from './types'
 
 const GITHUB = 'https://token.actions.githubusercontent.com'
 const githubKeys = jose.createRemoteJWKSet(new URL(`${GITHUB}/.well-known/jwks`))
 
 const STATUS = { unknown: 404, frozen: 403, expired: 410, already_claimed: 409, other_repository: 403 } as const
+
+/** A claim body holds one token. */
+const MAX_BODY_BYTES = 16 * 1024
 
 const refuse = (status: number, reason: string) => Response.json({ ok: false, reason }, { status })
 
@@ -37,7 +41,9 @@ export async function handleClaim(request: Request, env: Env, keys: jose.JWTVeri
   // An owner is a person. GitHub reserves this suffix for Apps, which many people share.
   if (github.githubUsername.endsWith('[bot]')) return refuse(403, 'person_required')
 
-  const body = (await request.json().catch(() => null)) as { claimToken?: unknown } | null
+  const text = await readBody(request)
+  if (text === null) return refuse(413, 'body_too_large')
+  const body = parse(text) as { claimToken?: unknown } | null
   const id = identityIn('clm', envName(env), body?.claimToken)
   if (!id) return refuse(400, 'claim_token_invalid')
 
@@ -46,4 +52,24 @@ export async function handleClaim(request: Request, env: Env, keys: jose.JWTVeri
   // If this fails the run fails, and running it again finishes the job.
   if (result.status === 'claimed') await env.GATE.getByName('gate').release(id)
   return Response.json(result)
+}
+
+/** The body as text, or null as soon as it is over the limit, whatever its Content-Length says. */
+async function readBody(request: Request): Promise<string | null> {
+  const decoder = new TextDecoder()
+  let [text, size] = ['', 0]
+  for await (const chunk of (request.body ?? []) as AsyncIterable<Uint8Array>) {
+    size += chunk.byteLength
+    if (size > MAX_BODY_BYTES) return null
+    text += decoder.decode(chunk, { stream: true })
+  }
+  return text
+}
+
+function parse(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
 }
