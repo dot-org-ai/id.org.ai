@@ -1,40 +1,15 @@
 /**
  * Auth Worker Tests
  *
- * Tests for JWT, API key, and admin token verification endpoints.
+ * JWT, API key and admin token verification, over HTTP and RPC. Tokens are
+ * really signed and really verified; only the network is stubbed: the two JWKS
+ * documents answer from the keys below, and any other request fails the test.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-
-// Mock jose module
-vi.mock('jose', () => ({
-  createRemoteJWKSet: vi.fn(() => vi.fn()),
-  jwtVerify: vi.fn(),
-}))
-
-// Mock caches API - using a more realistic implementation
-const mockCacheStore = new Map<string, string>()
-const mockCache = {
-  match: vi.fn(async (key: Request) => {
-    const data = mockCacheStore.get(key.url)
-    if (!data) return undefined
-    return new Response(data)
-  }),
-  put: vi.fn(async (key: Request, response: Response) => {
-    const text = await response.text()
-    mockCacheStore.set(key.url, text)
-  }),
-  delete: vi.fn(async (key: Request) => {
-    mockCacheStore.delete(key.url)
-    return true
-  }),
-}
-
-// @ts-expect-error - mock global caches
-globalThis.caches = { default: mockCache }
-
-// Import app AFTER setting up mocks
-import app from './index'
+import { createExecutionContext } from 'cloudflare:test'
+import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import app, { AuthRPC, AuthService } from './index'
 
 const TEST_ENV = {
   WORKOS_CLIENT_ID: 'client_test123',
@@ -43,14 +18,54 @@ const TEST_ENV = {
   ALLOWED_ORIGINS: 'https://example.com,https://app.example.com',
 }
 
+const ID_JWKS = 'https://auth.headless.ly/.well-known/jwks.json'
+const WORKOS_JWKS = 'https://api.workos.com/sso/jwks/client_test123'
+
+type Signer = { kid: string; privateKey: CryptoKey; jwk: object }
+async function signer(kid: string): Promise<Signer> {
+  const { publicKey, privateKey } = await generateKeyPair('RS256', { extractable: true })
+  return { kid, privateKey, jwk: { ...(await exportJWK(publicKey)), kid, alg: 'RS256', use: 'sig' } }
+}
+
+let idKey: Signer
+let workosKey: Signer
+let published: Record<string, object[]>
+beforeAll(async () => {
+  idKey = await signer('id-1')
+  workosKey = await signer('workos-1')
+})
+
+/** Sign a token. Each has its own `jti`, so no result is served from the cache of another test. */
+function sign(key: Signer, payload: JWTPayload, header: { typ?: string; crit?: string[] } = { typ: 'JWT' }): Promise<string> {
+  const { crit, ...rest } = header
+  const jwt = new SignJWT(payload).setProtectedHeader({ alg: 'RS256', kid: key.kid, ...rest, ...(crit && { crit, aud_bound: true }) }).setIssuedAt().setJti(crypto.randomUUID())
+  if (payload.exp === undefined) jwt.setExpirationTime('1h')
+  return jwt.sign(key.privateKey, crit && { crit: { aud_bound: true } })
+}
+const workosToken = (payload: JWTPayload) => sign(workosKey, { iss: 'https://api.workos.com', ...payload })
+const sessionToken = (payload: JWTPayload = {}) => sign(idKey, { iss: 'https://id.org.ai', aud: 'urn:id.org.ai:session', sub: 'user_123', sid: 'sid_1', ...payload })
+
+const oauthBinding = (answer: object = { valid: true, user: { id: 'user_123', email: 'test@example.com', roles: ['member'] } }) => ({ verifyToken: vi.fn().mockResolvedValue(answer) })
+const verify = async (token: string, env: object = TEST_ENV) => (await app.request('/verify', { headers: { Authorization: `Bearer ${token}` } }, env)).json() as Promise<any>
+
+const network = vi.fn(async (input: RequestInfo | URL) => {
+  const url = input instanceof Request ? input.url : String(input)
+  const keys = published[url]
+  if (!keys) throw new Error(`unexpected request to ${url}`)
+  return Response.json({ keys })
+})
+
 describe('Auth Worker', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
-    mockCacheStore.clear()
+    published = { [ID_JWKS]: [idKey.jwk], [WORKOS_JWKS]: [workosKey.jwk] }
+    network.mockClear()
+    vi.stubGlobal('fetch', network)
   })
 
   afterEach(() => {
-    vi.resetAllMocks()
+    const asked = network.mock.calls.map(([input]) => (input instanceof Request ? input.url : String(input)))
+    vi.unstubAllGlobals()
+    expect(asked.filter((url) => !published[url])).toEqual([])
   })
 
   describe('GET /health', () => {
@@ -63,23 +78,27 @@ describe('Auth Worker', () => {
   })
 
   describe('GET /me', () => {
-    // Note: /me endpoint uses c.req.cookie() which requires cookie middleware
-    // In production, Hono's cookie helper is available in Cloudflare Workers
-    // For these tests, we use Authorization header which works without middleware
-    
     it('returns user for valid admin token via Authorization header', async () => {
-      const res = await app.request('/me', {
-        headers: { Authorization: `Bearer ${TEST_ENV.ADMIN_TOKEN}` },
-      }, TEST_ENV)
-      // Cookie helper may not be available in test env, but Authorization should work
-      if (res.status === 500) {
-        // Cookie middleware issue - skip this specific test path
-        return
-      }
+      const res = await app.request('/me', { headers: { Authorization: `Bearer ${TEST_ENV.ADMIN_TOKEN}` } }, TEST_ENV)
       expect(res.status).toBe(200)
       const body = await res.json()
       expect(body.id).toBe('admin')
       expect(body.roles).toContain('admin')
+    })
+
+    it('reads the auth cookie, whole or in chunks', async () => {
+      const env = { ...TEST_ENV, OAUTH: oauthBinding() }
+      const token = await sessionToken()
+      for (const cookie of [`theme=dark; auth=${token}`, `auth.0=${token.slice(0, 200)}; auth.1=${token.slice(200)}`]) {
+        const res = await app.request('/me', { headers: { Cookie: cookie } }, env)
+        expect(res.status).toBe(200)
+        expect(await res.json()).toMatchObject({ id: 'user_123', email: 'test@example.com' })
+      }
+    })
+
+    it('returns 401 with no token or a bad one', async () => {
+      expect((await app.request('/me', {}, TEST_ENV)).status).toBe(401)
+      expect((await app.request('/me', { headers: { Authorization: 'Bearer a.b.c' } }, TEST_ENV)).status).toBe(401)
     })
   })
 
@@ -174,72 +193,61 @@ describe('Auth Worker', () => {
   })
 
   describe('JWT Verification', () => {
-    it('verifies valid JWT via oauth.do JWKS', async () => {
-      const jose = await import('jose')
-      vi.mocked(jose.jwtVerify).mockResolvedValueOnce({
-        payload: {
-          sub: 'user_123',
-          email: 'test@example.com',
-          name: 'Test User',
-          org_id: 'org_456',
-          roles: ['member'],
-          permissions: ['read', 'write'],
-        },
-        protectedHeader: { alg: 'RS256' },
-      } as never)
-
-      const res = await app.request('/verify', {
-        headers: { Authorization: 'Bearer valid.jwt.token' },
-      }, TEST_ENV)
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.valid).toBe(true)
-      expect(body.user.id).toBe('user_123')
-      expect(body.user.email).toBe('test@example.com')
-      expect(body.user.roles).toContain('member')
+    it('verifies a WorkOS access token against the WorkOS keys', async () => {
+      const token = await workosToken({ sub: 'user_123', email: 'test@example.com', name: 'Test User', org_id: 'org_456', roles: ['member'], permissions: ['read', 'write'] })
+      expect(await verify(token)).toMatchObject({
+        valid: true,
+        user: { id: 'user_123', email: 'test@example.com', name: 'Test User', organizationId: 'org_456', org: 'org_456', roles: ['member'], permissions: ['read', 'write'] },
+      })
     })
 
-    it('falls back to WorkOS JWKS when oauth.do fails', async () => {
-      const jose = await import('jose')
-      vi.mocked(jose.jwtVerify)
-        .mockRejectedValueOnce(new Error('oauth.do JWKS failed'))
-        .mockResolvedValueOnce({
-          payload: { sub: 'workos_user', email: 'workos@example.com' },
-          protectedHeader: { alg: 'RS256' },
-        } as never)
-
-      const res = await app.request('/verify', {
-        headers: { Authorization: 'Bearer workos.jwt.token' },
-      }, TEST_ENV)
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.valid).toBe(true)
-      expect(body.user.id).toBe('workos_user')
+    it('asks id.org.ai about its own session token, every time', async () => {
+      const OAUTH = oauthBinding()
+      const token = await sessionToken({ email: 'claimed@example.com' })
+      expect(await verify(token, { ...TEST_ENV, OAUTH })).toEqual({ valid: true, user: { id: 'user_123', email: 'test@example.com', roles: ['member'] } })
+      OAUTH.verifyToken.mockResolvedValue({ valid: false, error: 'Session ended' })
+      expect(await verify(token, { ...TEST_ENV, OAUTH })).toEqual({ valid: false, error: 'Session ended' })
+      expect(OAUTH.verifyToken.mock.calls).toEqual([[token], [token]])
     })
 
-    it('returns error when both JWKS verification fail', async () => {
-      const jose = await import('jose')
-      vi.mocked(jose.jwtVerify)
-        .mockRejectedValueOnce(new Error('oauth.do failed'))
-        .mockRejectedValueOnce(new Error('WorkOS failed'))
-
-      const res = await app.request('/verify', {
-        headers: { Authorization: 'Bearer invalid.jwt.token' },
-      }, TEST_ENV)
-      expect(res.status).toBe(200)
-      const body = await res.json()
+    it('refuses an id.org.ai session it cannot ask about', async () => {
+      const body = await verify(await sessionToken())
       expect(body.valid).toBe(false)
-      expect(body.error).toContain('JWT verification failed')
+      expect(body.error).toContain('OAUTH binding')
+    })
+
+    it.each([
+      ['an id_token', { aud: 'some_client' }, { typ: 'JWT' }],
+      ['an access token for a resource', { aud: 'https://api.example.com' }, { typ: 'at+jwt', crit: ['aud_bound'] }],
+      ['a token from another issuer', { iss: 'https://issuer.example.com' }, { typ: 'JWT' }],
+    ])('refuses %s signed with id.org.ai keys', async (_what, claims, header) => {
+      const OAUTH = oauthBinding()
+      const token = await sign(idKey, { iss: 'https://id.org.ai', sub: 'user_123', ...claims }, header)
+      expect((await verify(token, { ...TEST_ENV, OAUTH })).valid).toBe(false)
+      expect(OAUTH.verifyToken).not.toHaveBeenCalled()
+    })
+
+    it('returns error when neither key set verifies the token', async () => {
+      const stranger = await signer('workos-1') // same kid, other key
+      for (const token of ['invalid.jwt.token', await sign(stranger, { sub: 'user_123' }), await workosToken({ sub: 'user_123', exp: 1 })]) {
+        const body = await verify(token)
+        expect(body.valid).toBe(false)
+        expect(body.error).toContain('JWT verification failed')
+      }
+    })
+
+    it('fetches the keys again when one has been rotated in', async () => {
+      await verify(await workosToken({ sub: 'before' }))
+      const rotated = await signer('workos-2')
+      published[WORKOS_JWKS] = [rotated.jwk]
+      network.mockClear()
+      expect(await verify(await sign(rotated, { sub: 'after' }))).toMatchObject({ valid: true, user: { id: 'after' } })
+      expect(network).toHaveBeenCalledTimes(2)
     })
   })
 
   describe('API Key Verification', () => {
     it('rejects invalid API key format', async () => {
-      const jose = await import('jose')
-      vi.mocked(jose.jwtVerify)
-        .mockRejectedValueOnce(new Error('not a JWT'))
-        .mockRejectedValueOnce(new Error('not a JWT'))
-
       const res = await app.request('/verify?token=not_sk_prefix', {}, TEST_ENV)
       const body = await res.json()
       expect(body.valid).toBe(false)
@@ -317,11 +325,6 @@ describe('Auth Worker', () => {
     })
 
     it('rejects incorrect admin token', async () => {
-      const jose = await import('jose')
-      vi.mocked(jose.jwtVerify)
-        .mockRejectedValueOnce(new Error('not a JWT'))
-        .mockRejectedValueOnce(new Error('not a JWT'))
-
       const res = await app.request('/verify?token=wrong_admin_token', {}, TEST_ENV)
       const body = await res.json()
       expect(body.valid).toBe(false)
@@ -329,20 +332,11 @@ describe('Auth Worker', () => {
 
     it('rejects admin token with different length (timing-safe)', async () => {
       // This test ensures length mismatches are handled without timing leaks
-      const jose = await import('jose')
-      vi.mocked(jose.jwtVerify)
-        .mockRejectedValueOnce(new Error('not a JWT'))
-        .mockRejectedValueOnce(new Error('not a JWT'))
-
       // Token shorter than admin token
       const res1 = await app.request('/verify?token=short', {}, TEST_ENV)
       const body1 = await res1.json()
       expect(body1.valid).toBe(false)
       expect(body1.error).toBe('Invalid admin token')
-
-      vi.mocked(jose.jwtVerify)
-        .mockRejectedValueOnce(new Error('not a JWT'))
-        .mockRejectedValueOnce(new Error('not a JWT'))
 
       // Token longer than admin token
       const res2 = await app.request('/verify?token=this_is_a_much_longer_token_than_admin_secret_token_for_sure', {}, TEST_ENV)
@@ -364,70 +358,53 @@ describe('Auth Worker', () => {
   })
 
   describe('Caching', () => {
-    it('caches verification results', async () => {
-      // First request - should cache
-      const res1 = await app.request('/verify', {
-        headers: { Authorization: `Bearer ${TEST_ENV.ADMIN_TOKEN}` },
-      }, TEST_ENV)
-      expect((await res1.json()).valid).toBe(true)
+    it('caches verification results until invalidated', async () => {
+      const verifyToken = vi.fn(async () => ({ valid: true, user: { id: 'api_user' } }))
+      const env = { ...TEST_ENV, OAUTH: { verifyToken } }
+      const token = `sk_${crypto.randomUUID()}`
+      expect(await verify(token, env)).toEqual({ valid: true, user: { id: 'api_user' } })
+      expect(await verify(token, env)).toEqual({ valid: true, user: { id: 'api_user' }, cached: true })
+      expect(verifyToken).toHaveBeenCalledTimes(1)
 
-      // Verify cache.put was called
-      expect(mockCache.put).toHaveBeenCalled()
-
-      // Second request - cache should be hit
-      const res2 = await app.request('/verify', {
-        headers: { Authorization: `Bearer ${TEST_ENV.ADMIN_TOKEN}` },
-      }, TEST_ENV)
-      const body2 = await res2.json()
-      expect(body2.valid).toBe(true)
-      
-      // Verify cache.match was called for the second request
-      expect(mockCache.match).toHaveBeenCalled()
+      await app.request('/invalidate', { method: 'POST', headers: { Authorization: `Bearer ${TEST_ENV.ADMIN_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) }, env)
+      expect((await verify(token, env)).cached).toBeUndefined()
+      expect(verifyToken).toHaveBeenCalledTimes(2)
     })
   })
 
   describe('Role Extraction', () => {
-    it('extracts roles from JWT with roles array', async () => {
-      const jose = await import('jose')
-      vi.mocked(jose.jwtVerify).mockResolvedValueOnce({
-        payload: { sub: 'user1', roles: ['admin', 'editor'] },
-        protectedHeader: { alg: 'RS256' },
-      } as never)
+    it.each([
+      ['a roles array', { roles: ['admin', 'editor'] }, ['admin', 'editor']],
+      ['a singular role claim', { role: 'viewer' }, ['viewer']],
+      ['both, merged', { roles: ['admin'], role: 'superuser' }, ['admin', 'superuser']],
+    ])('extracts roles from %s', async (_what, claims, roles) => {
+      expect((await verify(await workosToken({ sub: 'user1', ...claims }))).user.roles).toEqual(roles)
+    })
+  })
 
-      const res = await app.request('/verify', {
-        headers: { Authorization: 'Bearer jwt.with.roles' },
-      }, TEST_ENV)
-      const body = await res.json()
-      expect(body.user.roles).toEqual(['admin', 'editor'])
+  describe('RPC, as bound by other workers', () => {
+    const rpc = (env: object = TEST_ENV) => new AuthRPC(createExecutionContext(), env as never)
+
+    it('authenticates a bearer token or an auth cookie', async () => {
+      const token = await workosToken({ sub: 'user_rpc', roles: ['admin'], permissions: ['read'] })
+      for (const result of [await rpc().authenticate(`Bearer ${token}`), await rpc().authenticate(null, `auth=${token}`)]) {
+        expect(result).toMatchObject({ ok: true, user: { id: 'user_rpc' } })
+      }
+      expect(await rpc().authenticate()).toEqual({ ok: false, status: 401, error: 'No token provided' })
+      expect(await rpc().authenticate('Bearer a.b.c')).toMatchObject({ ok: false, status: 401 })
     })
 
-    it('extracts role from JWT with singular role claim', async () => {
-      const jose = await import('jose')
-      vi.mocked(jose.jwtVerify).mockResolvedValueOnce({
-        payload: { sub: 'user1', role: 'viewer' },
-        protectedHeader: { alg: 'RS256' },
-      } as never)
-
-      const res = await app.request('/verify', {
-        headers: { Authorization: 'Bearer jwt.with.role' },
-      }, TEST_ENV)
-      const body = await res.json()
-      expect(body.user.roles).toEqual(['viewer'])
+    it('answers role and permission questions', async () => {
+      const token = await workosToken({ sub: 'user_rpc', roles: ['admin'], permissions: ['read'] })
+      expect(await rpc().isAdmin(token)).toBe(true)
+      expect(await rpc().isPlatformAdmin(token)).toBe(false)
+      expect(await rpc().hasPermissions(token, ['read'])).toBe(true)
+      expect(await rpc().hasPermissions(token, ['read', 'write'])).toBe(false)
+      expect(await rpc().getUser('a.b.c')).toBeNull()
     })
 
-    it('merges role into roles if not present', async () => {
-      const jose = await import('jose')
-      vi.mocked(jose.jwtVerify).mockResolvedValueOnce({
-        payload: { sub: 'user1', roles: ['admin'], role: 'superuser' },
-        protectedHeader: { alg: 'RS256' },
-      } as never)
-
-      const res = await app.request('/verify', {
-        headers: { Authorization: 'Bearer jwt.with.both' },
-      }, TEST_ENV)
-      const body = await res.json()
-      expect(body.user.roles).toContain('admin')
-      expect(body.user.roles).toContain('superuser')
+    it('is exported under both entrypoint names', () => {
+      expect(AuthService).toBe(AuthRPC)
     })
   })
 })
