@@ -11,7 +11,7 @@ This page is for the operator. The contract for callers is in [README.md](README
 | `IP_LIMIT_PER_HOUR`, `IPV6_SITE_LIMIT_PER_HOUR`, `NETWORK_LIMIT_PER_HOUR` | New registrations in any 60 minutes from one IPv4 address or IPv6 /64, one IPv6 /48, and one network |
 | `MAX_UNCLAIMED_PER_STARTUP`, `MAX_UNCLAIMED` | Identities holding a place at one time |
 
-`setRegistrationStop({ stopped: true })` stops all registration. With `startup` it stops only that one. The two are separate, so each must be lifted by itself. Keys that exist keep working. It also blocks repeats: an agent that lost its reply cannot fetch its key with the same `requestId` until the stop is lifted, and 10 minutes after its first request that is too late, unless the identity was paid for.
+`setRegistrationStop({ stopped: true })` stops all registration. With `startup` it stops only that one. The two are separate, so each must be lifted by itself. Keys that exist keep working. It also blocks repeats: an agent that lost its reply cannot fetch its key with the same `requestId` until the stop is lifted, and 10 minutes after its first request that is too late. If the identity was paid for, it has 30 days from its first request.
 
 `revoke({ identityId, keyId })` turns off one key, and `freeze({ identityId })` all keys of an identity, for good. `listKeys({ identityId })` gives each key's `keyId`, `startup`, `createdAt` and `status` (`active`, `claim_required`, `expired` or `revoked`), and never a secret.
 
@@ -30,11 +30,15 @@ What helps: a shorter `claimWithinSeconds`, freezing the identities that did it,
 Not built yet:
 
 - **A person must be able to list and revoke the keys of an agent they claimed**, with proof from the person and not from a key. Today only the operator can.
+- **An operator must be able to issue a new key** to an agent that lost its only key or had it stolen, also when it paid and never received one within 30 days. Today that identity can be frozen but not recovered.
+- **`issueKey` needs a rate limit.**
 - **Separate Workers must hold the three bindings.** If one Worker holds them all, a mistake in it can do everything.
 
 ## Test, deploy, smoke check
 
 **Deploy the issuer before any Worker that binds to it.** To remove it, delete those Workers first.
+
+Records written by commit `22d4d3d` cannot be read by later versions: a good key then answers `wrong_startup`. Do not upgrade an issuer that holds such records. None is running.
 
 Run these in the repo root. Put Platform's `bin/wrangler-lock` in front of every Wrangler command, as shown.
 
@@ -58,4 +62,4 @@ curl -s http://localhost:8799   # in a second terminal: { "ok": true, "passed": 
 # Stop `wrangler dev` at once: it holds the lock while it runs.
 ```
 
-In zsh, run `setopt sh_word_split` first, or write `$LOCK` out. The address assumes the account's subdomain is `dotdo.workers.dev`. If `wrangler deploy` prints another one, change `ISSUER` and deploy again. The smoke check cannot claim: for that, push the workflow above to a real repository.
+In zsh, run `setopt sh_word_split` first, or write `$LOCK` out. The address assumes the account's subdomain is `dotdo.workers.dev`. If `wrangler deploy` prints another one, change `ISSUER` and deploy again. The smoke check cannot claim: for that, push the workflow in [README.md](README.md) to a real repository.

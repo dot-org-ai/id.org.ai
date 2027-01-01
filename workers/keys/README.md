@@ -119,7 +119,7 @@ Send the same `requestId`, `startup` and `claimWithinSeconds` again. You get the
 
 It works for 10 minutes, and only until the key is used. After `verify` has answered valid or `claim_required`, or after a claim, a binding, a further key, a revoke or a freeze, the answer is `request_used`.
 
-A purchase does not end it. If a purchase arrives for a key that nobody has shown us yet, the same `requestId` still gets a key for that identity, with the time that was bought. Then the 10 minutes do not count, so a lost reply cannot leave a paid identity without a key.
+A purchase does not end it. If a purchase arrives for a key that nobody has shown us yet, the same `requestId` still gets a key for that identity, with the time that was bought. Then the 10 minutes do not count: the repeat works for 30 days from the first request. **After that the same `requestId` makes a new, unpaid identity**, so repeat a lost request soon.
 
 **`requestId` is a secret.** Use at least 32 random characters and never log it. Until first use, whoever knows it can replace the key. After first use it is worth nothing. We store only its hash, and forget it after 30 days.
 
@@ -135,7 +135,7 @@ Do it in this order:
 
 If you stop the old key first and the new one is lost, the agent has no key.
 
-- `revokeSelf` stops exactly the key presented, also if its time is over. It cannot name another key. If it could, somebody with one stolen key could stop all the others and lock the agent out.
+- `revokeSelf` stops exactly the key presented, also if its time is over. It cannot name another key. If it could, somebody with one stolen key could stop all the others. This does not help an agent whose **only** key is stolen: the thief can call `issueKey` and then stop the old key. The operator can revoke the thief's key, but cannot issue a new one yet.
 - Somebody with a stolen valid key can make more keys. So after a theft, the operator lists the keys with `listKeys` and revokes those that are not the agent's.
 - If the key is not valid, `issueKey` has the same `reason` as `verify`.
 - To use another startup, an agent registers there. That makes a separate identity.
