@@ -10,8 +10,8 @@ import type {
   BindResult,
   ChangeResult,
   Env,
-  IssueInput,
   IssueResult,
+  KeyProof,
   PurchaseEvent,
   PurchaseResult,
   RegisterInput,
@@ -47,7 +47,7 @@ export class IdentityKeys extends WorkerEntrypoint<Env> {
     const [keyHash, claimHash] = await Promise.all([sha256(key), sha256(claimToken)])
     const made = await this.#identity(id).enrol({ id, startup, at, claimWithinSeconds, keyId, keyHash, claimHash })
     if (!made.ok) return made
-    await this.#gate().confirm(id, startup, made.claimBy)
+    await this.#gate().confirm(id, made.claimBy)
     return { ok: true, id, keyId, key, expiresAt: made.expiresAt, claimToken, claimUrl: `${this.env.ISSUER}/api/claim` }
   }
 
@@ -57,37 +57,33 @@ export class IdentityKeys extends WorkerEntrypoint<Env> {
     return this.#identity(id).verify(await sha256(input.key), input.startup)
   }
 
-  /** A further key, at the same startup or another. It shares that startup's expiry. */
-  async issueKey(input: IssueInput): Promise<IssueResult> {
-    const { identityId, startup, claimWithinSeconds } = input ?? {}
-    if (!isIdentityId(identityId) || !isStartup(startup) || !isLife(claimWithinSeconds)) return invalid
+  /** Another key for the holder of a valid one, for the same identity and startup. The first keeps working. */
+  async issueKey(input: KeyProof): Promise<IssueResult> {
+    const env = envName(this.env)
+    const id = identityIn('ida', env, input?.key)
+    if (!id) return unknown
     const keyId = randomHex(8)
-    const key = mint('ida', envName(this.env), identityId)
-    const wanted = { startup, claimWithinSeconds, keyId, keyHash: await sha256(key) }
-    let made = await this.#identity(identityId).issue({ ...wanted, admitted: false })
-    if (made.ok === 'place') {
-      const place = await this.#gate().admit(identityId, startup, made.until)
-      if (!place.ok) return place
-      made = await this.#identity(identityId).issue({ ...wanted, admitted: true })
-    }
-    if (made.ok === 'place') throw new Error('unreachable: already admitted')
-    return made.ok ? { ...made, id: identityId, keyId, key } : made
+    const key = mint('ida', env, id)
+    const made = await this.#identity(id).issue(await sha256(input.key), input.startup, keyId, await sha256(key))
+    return made.ok ? { ...made, id, keyId, key } : made
   }
 
+  /** Operator call: an identity id is enough. Never pass on an agent's request without checking its key. */
   async revoke(input: { identityId: string; keyId: string }): Promise<ChangeResult> {
     return isIdentityId(input?.identityId) ? this.#identity(input.identityId).revoke(input.keyId) : unknown
   }
 
+  /** Operator call, like `revoke`. */
   async freeze(input: { identityId: string }): Promise<ChangeResult> {
     return isIdentityId(input?.identityId) ? this.#identity(input.identityId).freeze() : unknown
   }
 
-  /** Call only after the identity's own key has been verified. */
-  async bindClaim(input: { identityId: string; repo: string; defaultBranch?: string }): Promise<BindResult> {
-    const { identityId, repo, defaultBranch } = input ?? {}
-    if (!isIdentityId(identityId) || !isGitHubRepoName(repo)) return invalid
-    if (defaultBranch !== undefined && !isGitBranchName(defaultBranch)) return invalid
-    return this.#identity(identityId).bind(repo, defaultBranch)
+  async bindClaim(input: KeyProof & { repo: string; defaultBranch?: string }): Promise<BindResult> {
+    const { key, startup, repo, defaultBranch } = input ?? {}
+    const id = identityIn('ida', envName(this.env), key)
+    if (!id) return unknown
+    if (!isGitHubRepoName(repo) || (defaultBranch !== undefined && !isGitBranchName(defaultBranch))) return invalid
+    return this.#identity(id).bind(await sha256(key), startup, repo, defaultBranch)
   }
 
   async applyPurchase(event: PurchaseEvent): Promise<PurchaseResult> {
@@ -102,7 +98,7 @@ export class IdentityKeys extends WorkerEntrypoint<Env> {
     const contents = await sha256(JSON.stringify([env, startup, identityId, purchaseId, offer, revision, purchasedAt, expiresAt]))
     if ((await this.env.FIRST.getByName(`event:${eventId}`).value(contents)) !== contents) return { ok: false, reason: 'event_conflict' }
     const result = await this.#identity(identityId).purchase(startup, expiresAt)
-    if (result.ok) await this.#gate().release(identityId, startup)
+    if (result.ok) await this.#gate().release(identityId)
     return result
   }
 

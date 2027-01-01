@@ -19,13 +19,13 @@ describe('a claim', () => {
     expect(await check(r.key)).toEqual(after)
   })
 
-  it('covers every startup the identity has keys at', async () => {
+  it('covers every key the identity has', async () => {
     const r = await register()
-    const more = await keys.issueKey({ identityId: r.id, startup: OTHER, claimWithinSeconds: 60 })
+    const more = await keys.issueKey({ key: r.key, startup: STARTUP })
     if (!more.ok) throw new Error(more.reason)
     await claim(r.claimToken)
     clock.forward(DAY)
-    expect(await check(more.key, OTHER)).toMatchObject({ valid: true, level: 'account' })
+    expect(await check(more.key)).toMatchObject({ valid: true, level: 'account' })
   })
 
   it('gives one person one owner id, by GitHub user id and never by name', async () => {
@@ -68,14 +68,40 @@ describe('a claim', () => {
 
   it('can be bound to a repository and its default branch before the token is published', async () => {
     const r = await register()
-    expect(await keys.bindClaim({ identityId: r.id, repo: 'alice/app', defaultBranch: 'trunk' })).toEqual({ ok: true })
+    expect(await keys.bindClaim({ key: r.key, startup: STARTUP, repo: 'alice/app', defaultBranch: 'trunk' })).toEqual({ ok: true })
     expect((await claim(r.claimToken, { claims: { ...FORK, ...MALLORY } })).status).toBe(403)
     expect((await claim(r.claimToken, { branch: 'main' })).body).toMatchObject({ status: 'pending' })
-    expect(await keys.bindClaim({ identityId: r.id, repo: 'mallory/fork' })).toEqual({ ok: false, reason: 'claim_bound' })
+    expect(await keys.bindClaim({ key: r.key, startup: STARTUP, repo: 'mallory/fork' })).toEqual({ ok: false, reason: 'claim_bound' })
     expect((await claim(r.claimToken, { branch: 'trunk' })).body).toMatchObject({ status: 'claimed' })
-    for (const bad of [{ repo: '../x' }, { repo: 'a/b', defaultBranch: 'a b' }]) {
-      expect(await keys.bindClaim({ identityId: r.id, ...bad })).toEqual({ ok: false, reason: 'request_invalid' })
+    for (const bad of [{ repo: '../x' }, { repo: undefined as never }, { repo: 'a/b', defaultBranch: 'a b' }]) {
+      expect(await keys.bindClaim({ key: r.key, startup: STARTUP, ...bad })).toEqual({ ok: false, reason: 'request_invalid' })
     }
+  })
+
+  it('can be bound with a key whose time is over, but not with a revoked, misplaced or expired one', async () => {
+    const [r, revoked] = [await register({ claimWithinSeconds: 60 }), await register()]
+    const bind = (key: string, startup = STARTUP) => keys.bindClaim({ key, startup, repo: 'alice/app' })
+    clock.forward(HOUR)
+    expect(await check(r.key)).toEqual({ valid: false, reason: 'claim_required' })
+    expect(await bind(r.key, OTHER)).toEqual({ ok: false, reason: 'wrong_startup' })
+    expect(await bind(r.key)).toEqual({ ok: true })
+    expect((await claim(r.claimToken, { claims: { ...FORK, ...MALLORY } })).status).toBe(403)
+    await keys.revoke({ identityId: revoked.id, keyId: revoked.keyId })
+    expect(await bind(revoked.key)).toEqual({ ok: false, reason: 'revoked' })
+    clock.forward(30 * DAY)
+    expect(await bind(r.key)).toEqual({ ok: false, reason: 'expired' })
+  })
+
+  it('cannot be bound by someone who knows only the identity id', async () => {
+    const [r, mallory] = [await register(), await register()]
+    const repo = 'mallory/fork'
+    const guesses = [{ identityId: r.id }, { key: r.id }, { key: r.claimToken }, { key: `ida_test_${r.id}_${mallory.key.split('_')[3]}` }]
+    for (const guess of guesses) {
+      expect(await keys.bindClaim({ startup: STARTUP, repo, ...guess } as never)).toEqual({ ok: false, reason: 'unknown' })
+    }
+    // Her own key binds her own identity, whatever id she adds.
+    expect(await keys.bindClaim({ key: mallory.key, startup: STARTUP, repo, identityId: r.id } as never)).toEqual({ ok: true })
+    expect((await claim(r.claimToken)).body).toEqual({ ok: true, status: 'claimed', id: r.id })
   })
 
   it('can be repeated by its owner, and by nobody else', async () => {
@@ -105,12 +131,42 @@ describe('a claim', () => {
     expect(results.map((x) => x.status).sort()).toEqual([200, 403])
   })
 
-  it('is possible for 30 days, also for a paid identity', async () => {
-    const [r, paid] = [await register(), await register()]
-    await keys.applyPurchase(purchase(paid.id))
-    clock.forward(30 * DAY)
-    for (const x of [r, paid]) expect(await claim(x.claimToken)).toEqual({ status: 410, body: { ok: false, reason: 'expired' } })
-    expect(await check(paid.key)).toMatchObject({ valid: true, level: 'key' })
+  it('is possible for 30 days when nothing was bought', async () => {
+    const [r, late] = [await register(), await register()]
+    clock.forward(30 * DAY - 1000)
+    expect((await claim(r.claimToken)).status).toBe(200)
+    clock.forward(1000)
+    expect(await claim(late.claimToken)).toEqual({ status: 410, body: { ok: false, reason: 'expired' } })
+  })
+
+  it('bought for 365 days and claimed on day 200: same id, same key, level account', async () => {
+    const r = await register({ claimWithinSeconds: 86400 })
+    await keys.applyPurchase(purchase(r.id))
+    clock.forward(200 * DAY)
+    expect(await check(r.key)).toMatchObject({ valid: true, id: r.id, level: 'key' })
+    expect(await claim(r.claimToken)).toEqual({ status: 200, body: { ok: true, status: 'claimed', id: r.id } })
+    clock.forward(400 * DAY)
+    expect(await check(r.key)).toEqual({ valid: true, id: r.id, keyId: r.keyId, level: 'account', owner: expect.any(String) })
+  })
+
+  it('is possible until the last purchase ends, and no longer', async () => {
+    const [r, late] = [await register(), await register()]
+    for (const x of [r, late]) {
+      await keys.applyPurchase(purchase(x.id))
+      await keys.applyPurchase(purchase(x.id, { expiresAt: Date.now() + 40 * DAY }))
+    }
+    clock.forward(365 * DAY - 1000)
+    expect((await claim(r.claimToken)).status).toBe(200)
+    clock.forward(1000)
+    expect((await claim(late.claimToken)).body).toEqual({ ok: false, reason: 'expired' })
+  })
+
+  it('a purchase that ends within the 30 days does not shorten them', async () => {
+    const r = await register({ claimWithinSeconds: 60 })
+    await keys.applyPurchase(purchase(r.id, { expiresAt: Date.now() + 5 * DAY }))
+    clock.forward(20 * DAY)
+    expect(await check(r.key)).toEqual({ valid: false, reason: 'claim_required' })
+    expect((await claim(r.claimToken)).status).toBe(200)
   })
 
   it('a purchase after the claim changes nothing for the key', async () => {

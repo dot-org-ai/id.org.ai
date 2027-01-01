@@ -6,9 +6,9 @@
 import { DurableObject } from 'cloudflare:workers'
 import { isClaimedBranch, matchClaimBinding, type ClaimBinding, type GitHubClaim } from '../../src/sdk/claim/policy'
 import { CLAIM_WINDOW_MS, randomHex, sameHash } from './codec'
-import type { BindResult, ChangeResult, ClaimResult, Env, IssueResult, PurchaseResult, Refused, VerifyResult } from './types'
+import type { BindResult, ChangeResult, ClaimResult, Env, KeyRefusal, PurchaseResult, Refused, VerifyResult } from './types'
 
-/** After its last key has ended, an unclaimed identity still answers `expired` for this long. Then it is deleted. */
+/** After its claim window, an unclaimed identity still answers `expired` for this long. Then it is deleted. */
 const KEEP_MS = 30 * 24 * 60 * 60 * 1000
 /** Keys one identity can ever have, revoked ones included: the record stays small. */
 export const MAX_KEYS = 100
@@ -22,6 +22,7 @@ interface StoredKey {
 
 interface IdentityRecord {
   id: string
+  /** 30 days after registration. A purchase can move the real end later: see `#claimUntil`. */
   claimBy: number
   claimHash: string
   keys: StoredKey[]
@@ -76,27 +77,15 @@ export class IdentityObject extends DurableObject<Env> {
     return record.owner ? { ...who, level: 'account', owner: record.owner.id } : { ...who, level: 'key', expiresAt }
   }
 
-  /** `place` is asked for when an unclaimed identity has no access at the startup yet. */
-  issue(i: { startup: string; claimWithinSeconds: number; keyId: string; keyHash: string; admitted: boolean }):
-    | Exclude<IssueResult, { ok: true }>
-    | { ok: true; expiresAt?: number }
-    | { ok: 'place'; until: number } {
-    const record = this.#load()
-    if (!record) return { ok: false, reason: 'unknown' }
-    if (record.frozen) return { ok: false, reason: 'frozen' }
+  /** Another key for the holder of a valid one, at the same startup and with the same expiry. */
+  issue(proofHash: string, startup: string, keyId: string, keyHash: string): { ok: true; expiresAt?: number } | Refused<KeyRefusal | 'too_many_keys'> {
+    const proof = this.verify(proofHash, startup)
+    if (!proof.valid) return { ok: false, reason: proof.reason }
+    const record = this.#load()!
     if (record.keys.length >= MAX_KEYS) return { ok: false, reason: 'too_many_keys' }
-    const now = Date.now()
-    if (!record.owner) {
-      const until = record.access[i.startup]
-      if (until === undefined) {
-        if (now >= record.claimBy) return { ok: false, reason: 'expired' }
-        if (!i.admitted) return { ok: 'place', until: record.claimBy }
-        record.access[i.startup] = Math.min(now + i.claimWithinSeconds * 1000, record.claimBy)
-      } else if (until <= now) return { ok: false, reason: this.#lapsed(record) }
-    }
-    record.keys.push({ id: i.keyId, hash: i.keyHash, startup: i.startup })
+    record.keys.push({ id: keyId, hash: keyHash, startup })
     this.#save(record)
-    return record.owner ? { ok: true } : { ok: true, expiresAt: record.access[i.startup] }
+    return proof.level === 'account' ? { ok: true } : { ok: true, expiresAt: proof.expiresAt }
   }
 
   revoke(keyId: string): ChangeResult {
@@ -125,13 +114,15 @@ export class IdentityObject extends DurableObject<Env> {
     return { ok: true, expiresAt: record.access[startup] }
   }
 
-  /** Name the repository, and its default branch, before the claim token is published. */
-  bind(repo: string, defaultBranch?: string): BindResult {
-    const record = this.#load()
-    if (!record) return { ok: false, reason: 'unknown' }
-    if (record.frozen) return { ok: false, reason: 'frozen' }
+  /**
+   * Name the repository, and its default branch, before the claim token is
+   * published. A key whose time is over is proof enough while a claim is possible.
+   */
+  bind(proofHash: string, startup: string, repo: string, defaultBranch?: string): BindResult {
+    const proof = this.verify(proofHash, startup)
+    if (!proof.valid && proof.reason !== 'claim_required') return { ok: false, reason: proof.reason }
+    const record = this.#load()!
     if (record.owner || record.binding?.repositoryId) return { ok: false, reason: 'claim_bound' }
-    if (Date.now() >= record.claimBy) return { ok: false, reason: 'expired' }
     record.binding = { repo, defaultBranch, preBound: true, boundAt: Date.now() }
     this.#save(record)
     return { ok: true }
@@ -156,7 +147,7 @@ export class IdentityObject extends DurableObject<Env> {
     const record = this.#load()
     if (!record || !sameHash(record.claimHash, claimHash)) return { ok: false, reason: 'unknown' }
     if (record.frozen) return { ok: false, reason: 'frozen' }
-    if (!record.owner && Date.now() >= record.claimBy) return { ok: false, reason: 'expired' }
+    if (!record.owner && Date.now() >= this.#claimUntil(record)) return { ok: false, reason: 'expired' }
     const match = matchClaimBinding(record.binding, github)
     if (match === 'missing' || match === 'mismatch') return { ok: false, reason: 'other_repository' }
     if (record.owner) {
@@ -171,17 +162,22 @@ export class IdentityObject extends DurableObject<Env> {
     return isClaimedBranch(github.branch, record.binding.defaultBranch) ? 'claim' : { ok: true, status: 'pending', id: record.id }
   }
 
-  /** Delete an identity that nobody claimed, once the claim window and everything it bought are over. */
+  /** Delete an identity that nobody claimed, a while after it could last be claimed. */
   async alarm(): Promise<void> {
     const record = this.#load()
     if (!record || record.owner) return
-    const due = Math.max(record.claimBy, ...Object.values(record.access)) + KEEP_MS
+    const due = this.#claimUntil(record) + KEEP_MS
     if (due > Date.now()) await this.ctx.storage.setAlarm(due)
     else await this.ctx.storage.deleteAll()
   }
 
+  /** Free time ends inside the 30 days, so any later expiry was bought. What is paid for stays claimable. */
+  #claimUntil(record: IdentityRecord): number {
+    return Math.max(record.claimBy, ...Object.values(record.access))
+  }
+
   #lapsed(record: IdentityRecord): 'claim_required' | 'expired' {
-    return Date.now() < record.claimBy ? 'claim_required' : 'expired'
+    return Date.now() < this.#claimUntil(record) ? 'claim_required' : 'expired'
   }
 
   #load(): IdentityRecord | undefined {

@@ -33,7 +33,7 @@ export class RegistrationGate extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS hits (bucket TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS hits_bucket ON hits (bucket, at);
       CREATE INDEX IF NOT EXISTS hits_at ON hits (at);
-      CREATE TABLE IF NOT EXISTS unclaimed (id TEXT NOT NULL, startup TEXT NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (id, startup));
+      CREATE TABLE IF NOT EXISTS unclaimed (id TEXT PRIMARY KEY, startup TEXT NOT NULL, until INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS unclaimed_startup ON unclaimed (startup);
       CREATE INDEX IF NOT EXISTS unclaimed_until ON unclaimed (until);
       CREATE TABLE IF NOT EXISTS stops (startup TEXT PRIMARY KEY);
@@ -64,7 +64,7 @@ export class RegistrationGate extends DurableObject<Env> {
       if (n >= max) wait = Math.max(wait, seconds((oldest ?? now) + HOUR_MS - now))
     }
     if (wait > 0) return { ok: false, reason: 'rate_limited', retryAfterSeconds: wait }
-    const full = this.#full(r.newId, r.startup, now)
+    const full = this.#full(r.startup, now)
     if (full) return full
 
     for (const [bucket] of buckets) this.#sql.exec('INSERT INTO hits VALUES (?, ?)', bucket, now)
@@ -73,26 +73,15 @@ export class RegistrationGate extends DurableObject<Env> {
     return { ok: true, id: r.newId, at: now }
   }
 
-  /** The identity exists: keep its place until the claim window ends. */
-  confirm(id: string, startup: string, until: number): void {
-    const { rowsWritten } = this.#sql.exec('UPDATE unclaimed SET until = ? WHERE id = ? AND startup = ?', until, id, startup)
+  /** The identity exists: keep its place for the 30 days an unpaid one can be claimed. */
+  confirm(id: string, until: number): void {
+    const { rowsWritten } = this.#sql.exec('UPDATE unclaimed SET until = ? WHERE id = ?', until, id)
     if (rowsWritten === 0) throw new Error('registration lapsed before it finished')
   }
 
-  /** A place for an unclaimed identity's first key at a further startup. Safe to repeat. */
-  admit(id: string, startup: string, until: number): { ok: true } | Refused<LimitReason> {
-    const now = this.#prune()
-    if (this.#stopped(startup)) return { ok: false, reason: 'stopped' }
-    const full = this.#full(id, startup, now)
-    if (full) return full
-    this.#sql.exec('INSERT OR REPLACE INTO unclaimed VALUES (?, ?, ?)', id, startup, until)
-    return { ok: true }
-  }
-
-  /** Claimed (every startup) or paid (one startup): it no longer counts as unclaimed. */
-  release(id: string, startup?: string): void {
-    if (startup === undefined) this.#sql.exec('DELETE FROM unclaimed WHERE id = ?', id)
-    else this.#sql.exec('DELETE FROM unclaimed WHERE id = ? AND startup = ?', id, startup)
+  /** Claimed or paid: it no longer counts as unclaimed. */
+  release(id: string): void {
+    this.#sql.exec('DELETE FROM unclaimed WHERE id = ?', id)
   }
 
   /** The operator stop, for one startup or (without one) for all. */
@@ -105,14 +94,13 @@ export class RegistrationGate extends DurableObject<Env> {
     return this.#sql.exec("SELECT 1 FROM stops WHERE startup IN ('', ?)", startup).toArray().length > 0
   }
 
-  #full(id: string, startup: string, now: number): Refused<'capacity'> | null {
+  #full(startup: string, now: number): Refused<'capacity'> | null {
     const { here, all, next } = this.#sql
       .exec<{ here: number; all: number; next: number | null }>(
-        `SELECT (SELECT COUNT(*) FROM unclaimed WHERE startup = ?1 AND id != ?2) AS here,
-                (SELECT COUNT(DISTINCT id) FROM unclaimed WHERE id != ?2) AS "all",
+        `SELECT (SELECT COUNT(*) FROM unclaimed WHERE startup = ?) AS here,
+                (SELECT COUNT(*) FROM unclaimed) AS "all",
                 (SELECT MIN(until) FROM unclaimed) AS next`,
         startup,
-        id,
       )
       .one()
     if (here < limit(this.env, 'MAX_UNCLAIMED_PER_STARTUP') && all < limit(this.env, 'MAX_UNCLAIMED')) return null

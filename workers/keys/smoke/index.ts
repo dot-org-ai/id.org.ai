@@ -29,8 +29,13 @@ export async function smoke(keys: Service<IdentityKeys>): Promise<string[]> {
   expect('purchase again', await keys.applyPurchase(event), { ok: true, expiresAt: event.expiresAt })
   expect('same event, other contents', await keys.applyPurchase({ ...event, expiresAt: event.expiresAt + 1 }), { ok: false, reason: 'event_conflict' })
   expect('the key now has the bought expiry', await keys.verify({ key: r.key, startup }), { valid: true, expiresAt: event.expiresAt })
+  const second = await keys.issueKey({ key: r.key, startup })
+  expect('another key', second, { ok: true, id: r.id, expiresAt: event.expiresAt })
+  expect('an identity id is not a key', await keys.issueKey({ key: r.id, startup }), { ok: false, reason: 'unknown' })
   expect('revoke', await keys.revoke({ identityId: r.id, keyId: r.keyId }), { ok: true })
   expect('a revoked key', await keys.verify({ key: r.key, startup }), { valid: false, reason: 'revoked' })
+  if (!second.ok) throw new Error('another key: refused')
+  expect('the other key still works', await keys.verify({ key: second.key, startup }), { valid: true, id: r.id })
   return passed
 }
 
