@@ -12,7 +12,7 @@
  *
  * It implements the endpoints the auth flows call (authorize redirect,
  * authenticate for every grant the worker uses, magic_auth, users,
- * organizations, memberships, invitations, MFA, JWKS) with fixture data, keeps
+ * organizations, memberships, invitations, API keys, MFA, JWKS) with fixture data, keeps
  * state in memory, and never sends email. Test controls live under /__stub:
  *   GET  /__stub/codes?email=…        the last Magic Auth code for an address
  *   POST /__stub/reset                forget everything created since start
@@ -55,7 +55,7 @@ function fixtures() {
     { user_id: 'user_stub_multi', organization_id: 'org_stub_drivly', role: 'member' },
     { user_id: 'user_stub_multi', organization_id: 'org_stub_beta', role: 'member' },
   ].map((m) => ({ object: 'organization_membership', id: id('om'), status: 'active', created_at: now(), updated_at: now(), ...m, role: { slug: m.role } }))
-  return { users, orgs, memberships, invitations: [], codes: new Map(), pending: new Map(), challenges: new Map() }
+  return { users, orgs, memberships, invitations: [], apiKeys: new Map(), codes: new Map(), pending: new Map(), challenges: new Map() }
 }
 
 let db = fixtures()
@@ -322,7 +322,26 @@ const routes = [
 
   // ── Keys and JWKS (verification paths that must not reach api.workos.com) ──
   ['GET', /^\/sso\/jwks\/[^/]+$/, (req, res) => send(res, 200, { keys: [] })],
-  ['POST', /^\/api_keys\/validations$/, (req, res) => send(res, 200, { api_key: null })],
+
+  // ── API keys, at the paths and in the shapes WorkOS documents ─────────────
+  //    https://workos.com/docs/reference/authkit/api-keys (read 2027-01-01).
+  //    There is no POST or GET /api_keys: WorkOS answers 404, and so does this.
+  ['POST', /^\/organizations\/([^/]+)\/api_keys$/, async (req, res, m) => {
+    if (!db.orgs.some((o) => o.id === m[1])) return send(res, 404, { message: 'Not found' })
+    const b = await readBody(req)
+    const value = `sk_stub_${randomBytes(16).toString('hex')}`
+    const key = { object: 'api_key', id: id('api_key'), owner: { type: 'organization', id: m[1] }, name: b.name, obfuscated_value: `sk_...${value.slice(-4)}`, last_used_at: null, expires_at: b.expires_at ?? null, permissions: b.permissions ?? [], created_at: now(), updated_at: now() }
+    db.apiKeys.set(value, key)
+    return send(res, 201, { ...key, value })
+  }],
+  ['GET', /^\/organizations\/([^/]+)\/api_keys$/, (req, res, m) => send(res, 200, list([...db.apiKeys.values()].filter((k) => k.owner.id === m[1])))],
+  ['POST', /^\/api_keys\/validations$/, async (req, res) => send(res, 200, { api_key: db.apiKeys.get((await readBody(req)).value) ?? null })],
+  ['DELETE', /^\/api_keys\/([^/]+)$/, (req, res, m) => {
+    const found = [...db.apiKeys].find(([, k]) => k.id === m[1])
+    if (!found) return send(res, 404, { message: 'Not found' })
+    db.apiKeys.delete(found[0])
+    return send(res, 204, undefined)
+  }],
 
   // ── Test controls ──────────────────────────────────────────────────────
   ['GET', /^\/__stub\/codes$/, (req, res, _m, url) => {
@@ -352,4 +371,5 @@ const server = createServer(async (req, res) => {
   send(res, 404, { message: `workos-stub: no route for ${req.method} ${url.pathname}` })
 })
 
+server.keepAliveTimeout = 0 // never close a connection the worker may be about to use again
 server.listen(PORT, HOST, () => console.log(`[workos-stub] listening on http://${HOST}:${PORT}`))

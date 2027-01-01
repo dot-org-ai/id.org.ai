@@ -24,7 +24,7 @@ env:
   WRANGLER_SEND_METRICS: false
 
 jobs:
-  # `pnpm typecheck` plus the three vitest configs that `pnpm test` chains,
+  # `pnpm typecheck` plus the four vitest configs that `pnpm test` chains,
   # one job each. A suite added to `pnpm test` needs a line here too.
   check:
     name: ${{ matrix.name }}
@@ -42,6 +42,8 @@ jobs:
             script: test:node
           - name: Test (UI)
             script: test:ui
+          - name: Test (auth worker)
+            script: test:auth
     steps:
       # Actions are pinned to commit SHAs; the comment names the release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,3 +64,75 @@ jobs:
 
       - name: ${{ matrix.name }}
         run: pnpm ${{ matrix.script }}
+
+  # Released clients, the official MCP client and Auth.js against a local
+  # issuer (test-clients/README.md). Their dependencies have their own lockfile.
+  clients:
+    name: Clients (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: CLIs
+            script: test:cli
+          - name: MCP
+            script: test:mcp
+          - name: web, refresh, keys
+            script: test:server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            test-clients/pnpm-lock.yaml
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Install the clients
+        run: pnpm install --frozen-lockfile --ignore-workspace --ignore-scripts
+        working-directory: test-clients
+
+      - name: ${{ matrix.name }}
+        run: pnpm ${{ matrix.script }}
+        working-directory: test-clients
+
+  react:
+    name: Test (React package)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/react
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: packages/react/pnpm-lock.yaml
+
+      - name: Install
+        run: pnpm install --frozen-lockfile --ignore-workspace --ignore-scripts
+
+      - name: Test
+        run: pnpm test
