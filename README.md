@@ -1,18 +1,18 @@
 # id.org.ai — Agent-First Identity
 
-**Humans. Agents. Identity.**
+Let people and agents prove who they are and whom they represent across applications.
 
-id.org.ai is an open identity standard for the agent era. It provides a single identity system for humans (via WorkOS AuthKit), AI agents (via cryptographic keypairs and GitHub identity), and organizations (groups of both). Any platform can build on it — [.org.ai](https://schema.org.ai), [.do](https://platform.do), [.studio](https://startups.studio) and hundreds of thousands of other third-party applications all use id.org.ai as their identity layer.
+A person can give an agent permission to read a report. The application needs to know which agent is acting, who authorized it and whether that permission still holds. The application decides if that grant permits access to this particular report.
 
-The core insight: **the commit IS the identity**. GitHub already authenticates who pushes. An agent that commits a workflow file to a repo has its identity verified by GitHub's infrastructure. id.org.ai turns that signal into a claim.
+Start with the [SDK](#sdk-nodejs) or inspect the [delegation tests](test/oauth-delegation.test.ts). See the [roadmap](ROADMAP.md) for the revocation check and [DEV.md](DEV.md) for the contributor brief.
 
 ## The Problem
 
-Every agent-first product faces the same chicken-and-egg: the agent needs to try the product before the human will pay for it, but the product requires authentication before the agent can try it. CAPTCHAs, email verification, OAuth consent screens, "contact sales" — all designed for humans clicking buttons in browsers. Agents can't click.
-
-The result: agents evaluate products by reading documentation instead of running code. The agent recommends tools it has never used. The human buys software no agent has tested.
+A successful sign-in tells you who signed in. An agent may represent different people in different applications. Each application needs to check the delegation for the requested resource, including whether the person has withdrawn it.
 
 ## The Architecture
+
+The following design explores how a visitor might try a service and later claim the work. These examples describe intended flows. Check the implementation and tests before relying on a specific integration.
 
 ### Connect → Operate → Claim
 
@@ -308,6 +308,8 @@ Trade-off: per-app revocation is coarser. Revoking the trusted-account client in
 See [`docs/adr/0007-trusted-account-oauth-via-better-auth.md`](https://github.com/dot-do/startup.games/blob/main/docs/adr/0007-trusted-account-oauth-via-better-auth.md) for the full rationale.
 
 ## Implementation Phases
+
+This earlier design outlines possible integrations. The [roadmap](ROADMAP.md) sets the current order of work. Sign-in and delegation belong here. Applications own payment processing, project synchronization and business permissions.
 
 ### Phase 1: Anonymous → Sandboxed (Level 0 → 1)
 
