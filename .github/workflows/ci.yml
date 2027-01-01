@@ -1,0 +1,64 @@
+# Typecheck and the full test suite on every PR and every push to main.
+# Needs no repository secret: the Workers pool runs locally in Miniflare,
+# WorkOS is mocked, and vitest.config.ts supplies test-only bindings.
+# It only checks. Nothing here deploys or publishes.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels that PR's older run. Each run on main gets its own
+# group: in a shared one, GitHub drops a queued run when a newer one arrives,
+# even with cancel-in-progress off.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CI: true
+  WRANGLER_SEND_METRICS: false
+
+jobs:
+  # `pnpm typecheck` plus the three vitest configs that `pnpm test` chains,
+  # one job each. A suite added to `pnpm test` needs a line here too.
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Typecheck
+            script: typecheck
+          - name: Test (Workers pool)
+            script: test:workers
+          - name: Test (Node)
+            script: test:node
+          - name: Test (UI)
+            script: test:ui
+    steps:
+      # Actions are pinned to commit SHAs; the comment names the release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: ${{ matrix.name }}
+        run: pnpm ${{ matrix.script }}
