@@ -5,7 +5,8 @@
  */
 import { describe, it, expect, vi } from 'vitest'
 import { SELF, env } from 'cloudflare:test'
-import { rotateRefreshToken } from '../src/sdk/oauth/refresh-rotation'
+import { MAX_REPEATS, rotateRefreshToken } from '../src/sdk/oauth/refresh-rotation'
+import { createOAuthProvider } from '../worker/routes/oauth'
 import type { IdentityStub } from '../src/sdk/types'
 
 const CLIENT = 'auto_dev_cli'
@@ -61,14 +62,16 @@ describe('a refresh token repeated within the grace', () => {
     expect(await read(`refresh:${lost.body.refresh_token}`)).toEqual(stored)
   })
 
-  it('works 9 s after the rotation; at 11 s it ends the sign-in, and repeats do not extend it', async () => {
+  it('works 8, 23 and 29 s after the rotation; at 31 s it ends the sign-in, and repeats do not extend it', async () => {
     const { id } = await signIn()
     const { body: first } = await refresh(id)
-    await rotatedAgo(id, 9_000)
-    const { at } = (await read(`refresh:${id}`)).rotated
-    expect((await refresh(id)).body.refresh_token).toBe(first.refresh_token)
-    expect((await read(`refresh:${id}`)).rotated.at).toBe(at)
-    await rotatedAgo(id, 11_000)
+    for (const seconds of [8, 23, 29]) {
+      await rotatedAgo(id, seconds * 1000)
+      const { at } = (await read(`refresh:${id}`)).rotated
+      expect((await refresh(id)).body.refresh_token).toBe(first.refresh_token)
+      expect((await read(`refresh:${id}`)).rotated.at).toBe(at)
+    }
+    await rotatedAgo(id, 31_000)
     expect(await refresh(id)).toMatchObject(REFUSED)
     expect(await signedIn(first.access_token!)).toBe(false)
     expect(await refresh(first.refresh_token!)).toMatchObject(REFUSED)
@@ -92,13 +95,40 @@ describe('a refresh token repeated within the grace', () => {
 
   it('asking for another resource or scope is not a repeat: it ends the sign-in', async () => {
     const grant = { scopes: ['sb:read'], resource: 'https://api.sb' }
-    for (const other of [{ resource: 'https://api.sb/mcp' }, { resource: 'https://elsewhere.example' }, { scope: 'openid' }]) {
+    for (const other of [{ resource: 'https://api.sb/mcp' }, { scope: 'openid' }, { scope: 'sb:read openid' }]) {
       const { id } = await signIn(grant)
       const { body: first } = await refresh(id)
       expect((await refresh(id, { resource: 'https://api.sb', scope: 'sb:read' })).body.refresh_token).toBe(first.refresh_token) // the same, spelled out
       expect(await refresh(id, other)).toMatchObject(REFUSED)
       expect(await refresh(first.refresh_token!)).toMatchObject(REFUSED)
     }
+  })
+
+  it('the same scopes, however they are written, are the same request', async () => {
+    for (const scope of ['', ' ', 'profile openid email', 'openid openid email  profile']) {
+      const { id } = await signIn()
+      const { body: first } = await refresh(id)
+      expect([scope, (await refresh(id, { scope })).body.refresh_token]).toEqual([scope, first.refresh_token])
+    }
+  })
+
+  it('a rotation stamped in the future has no grace', async () => {
+    const { id } = await signIn()
+    const { body: first } = await refresh(id)
+    await rotatedAgo(id, -60_000)
+    expect(await refresh(id)).toMatchObject(REFUSED)
+    expect(await refresh(first.refresh_token!)).toMatchObject(REFUSED)
+  })
+
+  it('is answered 10 times; then refused, and the sign-in goes on', async () => {
+    const { id, family } = await signIn()
+    const answers = await Promise.all(Array.from({ length: 40 }, () => refresh(id)))
+    const served = answers.filter((a) => a.status === 200)
+    expect(served).toHaveLength(1 + MAX_REPEATS)
+    expect(new Set(served.map((a) => a.body.refresh_token)).size).toBe(1)
+    for (const a of answers.filter((a) => a.status !== 200)) expect(a).toMatchObject(REFUSED)
+    expect(await read(`fam-revoked:${family}`)).toBeUndefined()
+    expect((await refresh(served[0]!.body.refresh_token!)).status).toBe(200)
   })
 
   it('a sign-out during the grace is final, whichever token was revoked', async () => {
@@ -117,9 +147,120 @@ describe('a refresh token repeated within the grace', () => {
     const logged = async () => ((await oauth().queryAuditLog({ limit: 1000 })) as { events: any[] }).events.filter((e) => e.target === family)
     await refresh(id)
     expect(await logged()).toEqual([])
-    await refresh(id)
-    await vi.waitFor(async () => expect(await logged()).toMatchObject([{ event: 'oauth.refresh.repeated', actor: identityId, metadata: { clientId: CLIENT, afterMs: expect.any(Number) } }]))
+    for (let i = 0; i < 15; i++) await refresh(id)
+    // One when it is first repeated and one when the limit is passed, not one each.
+    const event = (repeats: number, refused: boolean) => ({ event: 'oauth.refresh.repeated', actor: identityId, metadata: { clientId: CLIENT, identityId, afterMs: expect.any(Number), repeats, refused } })
+    expect(await logged()).toHaveLength(2)
+    expect(await logged()).toEqual(expect.arrayContaining([expect.objectContaining(event(1, false)), expect.objectContaining(event(MAX_REPEATS + 1, true))]))
     expect(JSON.stringify(await logged())).not.toContain('rt_')
+  })
+})
+
+describe('introspection agrees with the token endpoint during the grace period', () => {
+  const send = async (path: string, body: Record<string, string>, headers: Record<string, string> = {}) => {
+    const res = await SELF.fetch(`https://id.org.ai${path}`, { method: 'POST', headers, body: new URLSearchParams(body) })
+    return answer(res)
+  }
+  /** All of an answer but its random request id. */
+  const answer = async (res: Response) => JSON.parse(JSON.stringify({ status: res.status, headers: [...res.headers], body: await res.text() }).replace(/req_[\w-]+/g, 'req')) as { status: number; headers: string[][]; body: string }
+  const introspect = async (token: string) => JSON.parse((await send('/oauth/introspect', { token })).body)
+
+  it('active until the grace ends, then not; not after a sign-out', async () => {
+    const { id } = await signIn()
+    const before = await introspect(id)
+    expect(before.active).toBe(true)
+    await refresh(id)
+    for (const seconds of [0, 8, 23, 29]) {
+      await rotatedAgo(id, seconds * 1000)
+      expect(await introspect(id)).toEqual(before)
+    }
+    await rotatedAgo(id, 31_000)
+    expect(await introspect(id)).toEqual({ active: false })
+
+    const other = await signIn()
+    await refresh(other.id)
+    await revoke(other.id)
+    expect(await introspect(other.id)).toEqual({ active: false })
+  })
+
+  it('no request that leaves a token unspent answers differently after a rotation', async () => {
+    const { id, family } = await signIn({ scopes: ['sb:read'], resource: 'https://api.sb' })
+    const token = { grant_type: 'refresh_token', refresh_token: id, client_id: CLIENT }
+    const probes = () =>
+      Promise.all([
+        send('/oauth/introspect', { token: id }),
+        send('/oauth/introspect', { token: id, token_type_hint: 'refresh_token' }),
+        send('/oauth/token', { ...token, client_id: 'auto_dev_web' }),
+        send('/oauth/token', { grant_type: 'refresh_token', refresh_token: id }),
+        send('/oauth/token', { ...token, resource: 'https://elsewhere.example' }),
+        send('/oauth/token', { ...token, resource: 'not a url' }),
+        send('/oauth/token', { ...token, grant_type: 'authorization_code', code: id }),
+        send('/oauth/token', { client_id: CLIENT, grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange', subject_token: id, subject_token_type: 'urn:ietf:params:oauth:token-type:refresh_token' }),
+        send('/oauth/userinfo', {}, { authorization: `Bearer ${id}` }),
+        SELF.fetch('https://id.org.ai/oauth/userinfo', { headers: { authorization: `Bearer ${id}` } }).then(answer),
+        SELF.fetch('https://id.org.ai/me', { headers: { authorization: `Bearer ${id}` } }).then(answer),
+      ])
+    const before = await probes()
+    expect((await refresh(id)).status).toBe(200)
+    for (const seconds of [0, 8, 23, 29]) {
+      await rotatedAgo(id, seconds * 1000)
+      expect(await probes()).toEqual(before)
+    }
+    expect(await read(`fam-revoked:${family}`)).toBeUndefined()
+
+    // Revoking answers the same too, and ends the sign-in either way.
+    const unrotated = await signIn()
+    expect(await send('/oauth/revoke', { token: id })).toEqual(await send('/oauth/revoke', { token: unrotated.id }))
+  })
+})
+
+describe('a Durable Object still on the build without rotateRefreshToken', () => {
+  /** refresh(), with the real shard failing only that call. */
+  function refreshWhere(error: Error) {
+    const real = oauth() as any
+    const stub = new Proxy({}, { get: (_, method) => (method === 'rotateRefreshToken' ? () => Promise.reject(error) : (...args: unknown[]) => real[method](...args)) })
+    const IDENTITY = { idFromName: (name: string) => name, get: (name: string) => (name === 'oauth' ? stub : shard(name)) }
+    const provider = createOAuthProvider({ ...(env as any), IDENTITY })
+    return async (refresh_token: string) => {
+      const res = await provider.handleToken(new Request('https://id.org.ai/oauth/token', { method: 'POST', body: new URLSearchParams({ grant_type: 'refresh_token', client_id: CLIENT, refresh_token }) }))
+      return { status: res.status, body: (await res.json()) as Record<string, string> }
+    }
+  }
+  const missing = new TypeError('The RPC receiver does not implement the method "rotateRefreshToken".') // workerd's words
+
+  it('refreshes as that build does: a repeat ends the sign-in', async () => {
+    const { id, family } = await signIn()
+    const there = refreshWhere(missing)
+    const { status, body } = await there(id)
+    expect(status).toBe(200)
+    expect(await signedIn(body.access_token!)).toBe(true)
+    expect(await read(`refresh:${body.refresh_token}`)).toMatchObject({ revoked: false, family })
+    expect((await there(body.refresh_token!)).status).toBe(200)
+    expect(await there(id)).toMatchObject(REFUSED)
+    expect(await read(`fam-revoked:${family}`)).toBeTruthy()
+  })
+
+  it('of several at once, one wins', async () => {
+    const { id } = await signIn()
+    const there = refreshWhere(missing)
+    const answers = await Promise.all([there(id), there(id), there(id), there(id)])
+    expect(answers.map((a) => a.status).sort()).toEqual([200, 400, 400, 400])
+  })
+
+  it('a token rotated with a grace is spent there, and its successor goes on', async () => {
+    const { id } = await signIn()
+    const { body } = await refresh(id)
+    const there = refreshWhere(missing)
+    expect((await there(body.refresh_token!)).status).toBe(200)
+    expect(await there(id)).toMatchObject(REFUSED)
+  })
+
+  it('any other failure is thrown, and the token is unspent', async () => {
+    for (const message of ['Network connection lost.', 'The RPC receiver does not implement the method "other".', `failed: ${missing.message}`]) {
+      const { id } = await signIn()
+      await expect(refreshWhere(new Error(message))(id)).rejects.toThrow(message)
+      expect((await refresh(id)).status).toBe(200)
+    }
   })
 })
 

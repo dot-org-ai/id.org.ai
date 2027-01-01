@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { Machine, type Cli } from './harness/cli'
-import { deviceGrant, expire, introspect, newOrg, newPerson, post, refresh, revoke, signedIn, userinfo } from './harness/issuer'
+import { deviceGrant, expire, introspect, newOrg, newPerson, post, refresh, revoke, rotatedAgo, signedIn, userinfo } from './harness/issuer'
 
 const CLIENT = 'auto_dev_cli'
 const VERSIONS: Cli[] = ['auto.dev 0.1.29', 'auto.dev 0.1.18', 'auto.dev 0.1.0']
@@ -70,6 +70,7 @@ describe.concurrent.each(VERSIONS)('%s', (cli) => {
       expect(token.refreshToken).toMatch(/^rt_/)
       expect(token.refreshToken).not.toBe(previous)
       expect(token.expiresAt! - Date.now()).toBeGreaterThan(3500_000)
+      await rotatedAgo(previous, 31_000)
       expect(await introspect(previous)).toEqual({ active: false })
       previous = token.refreshToken!
     }

@@ -52,7 +52,7 @@
 // more ergonomic API surface for external consumers.
 // ============================================================================
 
-import { isWithinGrace, rotateRefreshToken, type RotateRefreshTokenInput, type RotateRefreshTokenResult, type Rotation } from './refresh-rotation'
+import { mayBeWithinGrace, requestedScopes, rotateRefreshToken, type RotateRefreshTokenInput, type RotateRefreshTokenResult, type Rotation } from './refresh-rotation'
 import { SigningKeyManager, signJWT, verifyJWTWithKeyManager, type AccessTokenClaims } from '../jwt/signing'
 import {
   ACCESS_TOKEN_JWT_TTL,
@@ -1843,7 +1843,8 @@ export class OAuthProvider {
     // Try as refresh token
     if (token.startsWith('rt_')) {
       const tokenData = await this.storage.get<RefreshToken>(`refresh:${token}`)
-      if (tokenData && !tokenData.revoked && tokenData.expiresAt > Date.now() && !(await this.isTokenRevoked(tokenData))) {
+      // A token just rotated is still answered by the token endpoint, so it is active here too.
+      if (tokenData && (!tokenData.revoked || mayBeWithinGrace(tokenData.rotated)) && tokenData.expiresAt > Date.now() && !(await this.isTokenRevoked(tokenData))) {
         const identity = tokenData.identityId ? await this.getIdentity(tokenData.identityId) : null
         const tier = tierFromLevel(identity?.level)
         return jsonResponse({
@@ -2105,7 +2106,7 @@ export class OAuthProvider {
       await this.revokeRefreshTokenFamily(tokenData.family)
       return oauthError('invalid_grant', 'Refresh token has been revoked')
     }
-    if (tokenData.revoked && !isWithinGrace(tokenData.rotated)) return replayed()
+    if (tokenData.revoked && !mayBeWithinGrace(tokenData.rotated)) return replayed()
 
     // ── Check expiration ────────────────────────────────────────────────
     if (tokenData.expiresAt < Date.now()) {
@@ -2114,7 +2115,7 @@ export class OAuthProvider {
 
     // ── RFC 8707: a resource sent with the refresh must be the grant's ───
     const target = this.tokenRequestResource(body, tokenData.resource)
-    if (!target.ok) return tokenData.revoked ? replayed() : target.response
+    if (!target.ok) return target.response
 
     // A grant made for a workspace (org_id, backend.md#b6) refreshes only while
     // the Person is still in it (phase 5 review S1). Refused before the token
@@ -2151,21 +2152,22 @@ export class OAuthProvider {
     // ── Rotate: retire this token and store its successor in one step. Of
     //    parallel refreshes one rotates; the rest get the same successor ───
     const successor = newRefreshToken(grant)
-    const scope = (body.scope?.split(' ').filter(Boolean) ?? tokenData.scopes).slice().sort()
-    const input = { id: refreshTokenId, request: JSON.stringify([target.resource ?? null, scope]), successor, index: refreshTokenIndex(successor) }
+    const input = { id: refreshTokenId, request: JSON.stringify([target.resource ?? null, requestedScopes(body.scope, tokenData.scopes)]), successor, index: refreshTokenIndex(successor) }
     const rotation = this.storage.rotateRefreshToken
       ? await this.storage.rotateRefreshToken(input)
       : await rotateRefreshToken<RefreshToken>({ get: (key) => this.storage.get(key), put: (entries) => this.putAll(entries) }, input)
     if (rotation.outcome === 'replayed') return replayed()
-    if (rotation.outcome === 'claimed') return oauthError('invalid_grant', 'Refresh token has already been used')
-    if (rotation.outcome === 'repeated') {
+    // One event when a rotated token is first repeated, and one if the repeats
+    // run past the limit; not one for each.
+    if ((rotation.outcome === 'repeated' && rotation.repeats === 1) || (rotation.outcome === 'refused' && rotation.first)) {
       await this.safeEmitAudit({
         event: 'oauth.refresh.repeated',
         actor: tokenData.identityId,
         target: tokenData.family,
-        metadata: { clientId, identityId: tokenData.identityId, afterMs: rotation.afterMs },
+        metadata: { clientId, identityId: tokenData.identityId, afterMs: rotation.afterMs, repeats: rotation.repeats, refused: rotation.outcome === 'refused' },
       })
     }
+    if (rotation.outcome === 'claimed' || rotation.outcome === 'refused') return oauthError('invalid_grant', 'Refresh token has already been used')
 
     // ── Issue the new pair (same family for rotation tracking) ───────────
     return this.issueTokenPair({ ...grant, refreshToken: rotation.outcome === 'repeated' ? rotation.successor : successor })

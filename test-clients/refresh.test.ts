@@ -88,12 +88,12 @@ describe('a refresh that is refused', () => {
     for (const a of answers) expect((await userinfo(a.body.access_token)).status).toBe(200)
   })
 
-  it('a refresh token used a second time answers the same successor for 10 seconds, then ends the whole sign-in', async () => {
+  it('a refresh token used a second time answers the same successor for 30 seconds, then ends the whole sign-in', async () => {
     const grant = await deviceGrant(CLIENT, browser)
     const { body: next } = await refresh(CLIENT, grant.refresh_token)
     expect((await refresh(CLIENT, grant.refresh_token)).body.refresh_token).toBe(next.refresh_token)
     expect((await userinfo(next.access_token)).status).toBe(200)
-    await rotatedAgo(grant.refresh_token, 11_000)
+    await rotatedAgo(grant.refresh_token, 31_000)
     expect(await refresh(CLIENT, grant.refresh_token)).toMatchObject({ status: 400, body: { error: 'invalid_grant' } })
     expect((await userinfo(next.access_token)).status).toBe(401)
     expect(await refresh(CLIENT, next.refresh_token)).toMatchObject({ status: 400, body: { error: 'invalid_grant' } })

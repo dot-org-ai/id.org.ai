@@ -10,7 +10,7 @@ import type { OAuthClientInformationMixed, OAuthTokens } from '@modelcontextprot
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from 'vitest'
 import { Browser } from './harness/browser'
 import { CIMD_CLIENT } from './harness/fixtures'
-import { expire, introspect, issuerUrl, newPerson, post, refresh, revoke, signedIn, userinfo } from './harness/issuer'
+import { expire, introspect, issuerUrl, newPerson, post, refresh, revoke, rotatedAgo, signedIn, userinfo } from './harness/issuer'
 import { ResourceServer } from './harness/resource-server'
 
 let server: ResourceServer
@@ -121,6 +121,7 @@ describe.each(KINDS)('$kind', ({ host: newHost }) => {
       expect(host.saved!.access_token).not.toBe(old.access_token)
       expect(host.saved!.refresh_token).not.toBe(old.refresh_token)
       expect(await introspect(host.saved!.access_token)).toMatchObject({ active: true, aud: server.url })
+      await rotatedAgo(old.refresh_token!, 31_000) // the grace for a repeat
       expect(await introspect(old.refresh_token!)).toEqual({ active: false })
     }
     expect(host.asked).toBeUndefined()

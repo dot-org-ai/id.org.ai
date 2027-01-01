@@ -66,6 +66,11 @@ export function getOAuthProvider(c: any, extra: { renderConsent?: ConsentRendere
   return createOAuthProvider(c.env, c.req.raw, extra)
 }
 
+/** What the runtime throws when the Durable Object has no `rotateRefreshToken` (vitest's wrapper leaves out "the method"). */
+function isMissingRotate(err: unknown): boolean {
+  return err instanceof Error && /^The RPC receiver does not implement (the method )?"rotateRefreshToken"\.$/.test(err.message)
+}
+
 /**
  * The OAuth provider over the shared 'oauth' Durable Object shard. `request`
  * (optional) supplies the IP and user agent for audit events; RPC callers
@@ -117,7 +122,26 @@ export function createOAuthProvider(env: Env, request?: Request, extra: { render
         const result = await stub.consumeBudget({ key, max: 1, windowMs: ttlMs })
         return result.allowed
       },
-      rotateRefreshToken: (input) => stub.rotateRefreshToken(input),
+      async rotateRefreshToken(input) {
+        try {
+          return await stub.rotateRefreshToken(input)
+        } catch (err) {
+          // Cloudflare may keep an active Durable Object on its old code for
+          // minutes after a deploy, so this Worker can reach one without the
+          // method: rotate as that build does, with no grace. Any other error
+          // is thrown. Remove this branch in the release after the first one
+          // with IdentityDO.rotateRefreshToken, once that is not to be rolled
+          // back.
+          if (!isMissingRotate(err)) throw err
+          const { value: token } = (await stub.oauthStorageOp({ op: 'get', key: `refresh:${input.id}` })) as { value?: typeof input.successor }
+          if (!token || token.revoked) return { outcome: 'replayed' }
+          if (!(await this.claimOnce!(`rt-rotation:${input.id}`, 30 * 24 * 3600 * 1000 + 60_000))) return { outcome: 'claimed' }
+          for (const [key, value] of Object.entries({ [`refresh:${input.id}`]: { ...token, revoked: true }, [`refresh:${input.successor.id}`]: input.successor, ...input.index })) {
+            await stub.oauthStorageOp({ op: 'put', key, value })
+          }
+          return { outcome: 'rotated' }
+        }
+      },
     },
     config: {
       issuer: base,

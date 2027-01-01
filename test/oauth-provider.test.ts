@@ -959,7 +959,7 @@ describe('OAuthProvider', () => {
 
       // Replay old token, after the grace (test/refresh-grace.test.ts)
       const spent = (await storage.get<{ rotated: { at: number } }>(`refresh:${rt1}`))!
-      await storage.put(`refresh:${rt1}`, { ...spent, rotated: { ...spent.rotated, at: spent.rotated.at - 11_000 } })
+      await storage.put(`refresh:${rt1}`, { ...spent, rotated: { ...spent.rotated, at: spent.rotated.at - 31_000 } })
       const r2 = await provider.handleToken(makeTokenRequest({ grant_type: 'refresh_token', refresh_token: rt1, client_id: clientId }))
       expect(r2.status).toBe(400)
       expect((await r2.json() as Record<string, unknown>).error_description).toContain('revoked')
@@ -1356,6 +1356,8 @@ describe('OAuthProvider', () => {
       const t = await getAuthCodeTokens(provider, clientId, redir, 'user-1', verifier)
       const rt = t.refresh_token as string
       await provider.handleToken(makeTokenRequest({ grant_type: 'refresh_token', refresh_token: rt, client_id: clientId }))
+      const spent = (await storage.get<{ rotated: { at: number } }>(`refresh:${rt}`))! // after the grace
+      await storage.put(`refresh:${rt}`, { ...spent, rotated: { ...spent.rotated, at: spent.rotated.at - 31_000 } })
       expect((await (await introspect(rt)).json() as Record<string, unknown>).active).toBe(false)
     })
 
