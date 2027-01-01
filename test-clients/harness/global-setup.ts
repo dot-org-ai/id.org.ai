@@ -1,23 +1,46 @@
 /**
- * One local issuer per run: test-visual/workos-stub.mjs for WorkOS and
- * scripts/dev-worker.mjs for the worker, both on free loopback ports, with
- * state, HOME and config in a temp folder that is deleted afterwards.
+ * One local issuer per run (servers.mjs), on free loopback ports, with HOME and
+ * every file it or a CLI writes in a temp folder that goes away with the run.
  */
-import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { TestProject } from 'vitest/node'
 
-const ROOT = fileURLToPath(new URL('../../', import.meta.url))
-
 declare module 'vitest' {
   export interface ProvidedContext {
     issuer: string
     workos: string
     tmp: string
+  }
+}
+
+const PREFIX = 'id-org-ai-clients-'
+/** Names the run that made a temp folder, by process id. Only folders that have it are ever swept. */
+const OWNER = '.id-org-ai-test-clients-owner'
+
+const alive = (pid: number) => {
+  try {
+    return process.kill(pid, 0)
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+/** Clean up after runs that could not do it themselves (everything killed at once). */
+function sweep(base: string): void {
+  for (const name of readdirSync(base)) {
+    const dir = join(base, name)
+    if (!name.startsWith(PREFIX) || !existsSync(join(dir, OWNER))) continue
+    if (alive(Number(readFileSync(join(dir, OWNER), 'utf8')))) continue
+    for (const line of execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).split('\n')) {
+      const [, pid, command] = line.match(/^\s*(\d+)\s+(.*)$/) ?? []
+      if (command?.startsWith(`${join(dir, 'workerd')} `)) process.kill(Number(pid), 'SIGKILL')
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
 }
 
@@ -32,92 +55,47 @@ function freePort(): Promise<number> {
   })
 }
 
-/** Start a process in its own group, so everything it spawns stops with it. */
-function start(name: string, script: string, args: string[], env: NodeJS.ProcessEnv) {
-  const child: ChildProcess = spawn(process.execPath, [join(ROOT, script), ...args], { cwd: ROOT, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
-  let log = ''
-  const keep = (d: Buffer) => {
-    log = (log + d.toString()).slice(-20_000)
-    if (process.env.ISSUER_LOG) process.stderr.write(d)
-  }
-  child.stdout!.on('data', keep)
-  child.stderr!.on('data', keep)
-  return {
-    async ready(url: string, timeoutMs: number) {
-      const end = Date.now() + timeoutMs
-      while (Date.now() < end) {
-        if (child.exitCode !== null) break
-        const ok = await fetch(url, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok, () => false)
-        if (ok) return
-        await new Promise((r) => setTimeout(r, 150))
-      }
-      throw new Error(`${name} did not answer ${url}\n${log}`)
-    },
-    /** Stop the group, and wait until all of it is gone. */
-    async stop() {
-      const signal = (sig: NodeJS.Signals | 0) => {
-        try {
-          return process.kill(-child.pid!, sig)
-        } catch {
-          return false
-        }
-      }
-      const start = Date.now()
-      signal('SIGTERM')
-      while (signal(0)) {
-        if (Date.now() - start > 5000) signal('SIGKILL')
-        await new Promise((r) => setTimeout(r, 50))
-      }
-    },
-  }
-}
-
 export default async function setup(project: TestProject) {
   // realpath: macOS's /var is a link, and the CLI guard compares real paths.
-  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'id-org-ai-clients-')))
+  const base = realpathSync(tmpdir())
+  sweep(base)
+  const tmp = mkdtempSync(join(base, PREFIX))
+  writeFileSync(join(tmp, OWNER), String(process.pid))
   const home = join(tmp, 'issuer-home')
   mkdirSync(home)
   const [stubPort, port] = [await freePort(), await freePort()]
-  const workos = `http://127.0.0.1:${stubPort}`
-  const issuer = `http://localhost:${port}`
 
-  // Nothing is inherited but PATH: no CLOUDFLARE_*, no WORKOS_*, no real HOME.
-  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), TMPDIR: tmp, CI: '1', NO_COLOR: '1', WRANGLER_SEND_METRICS: 'false', CLOUDFLARE_CF_FETCH_ENABLED: 'false' }
-  const envFile = join(tmp, 'issuer.env')
-  writeFileSync(
-    envFile,
-    Object.entries({
-      WORKOS_API_BASE: workos,
-      WORKOS_API_KEY: 'sk_test_local_stub',
-      WORKOS_CLIENT_ID: 'client_local_stub',
-      REDIRECT_URI: `${issuer}/api/callback`,
-      AUTH_SECRET: 'test-only-auth-secret',
-      JWKS_SECRET: 'test-only-jwks-secret',
+  const servers = spawn(process.execPath, [fileURLToPath(new URL('./servers.mjs', import.meta.url)), JSON.stringify({ tmp, port, stubPort })], {
+    // Nothing is inherited but PATH: no CLOUDFLARE_*, no WORKOS_*, no real HOME.
+    env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), TMPDIR: tmp, CI: '1', NO_COLOR: '1' },
+    // Its own group: Ctrl-C reaches the test run, and the servers stop after it.
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  })
+  let log = ''
+  for (const stream of [servers.stdout!, servers.stderr!]) {
+    stream.on('data', (d: Buffer) => {
+      log = (log + d.toString()).slice(-20_000)
+      if (process.env.ISSUER_LOG) process.stderr.write(d)
     })
-      .map(([k, v]) => `${k}=${v}\n`)
-      .join(''),
-  )
-
-  const stub = start('workos-stub', 'test-visual/workos-stub.mjs', [], { ...env, STUB_PORT: String(stubPort) })
-  const worker = start(
-    'issuer',
-    'scripts/dev-worker.mjs',
-    [join(ROOT, 'test-clients/harness/issuer-entry.ts'), '--config', 'wrangler.jsonc', '--env-file', envFile, '--persist-to', join(tmp, 'state'), '--inspector-port', '0', '--show-interactive-dev-session=false'],
-    { ...env, PORT: String(port) },
-  )
+  }
+  const stopped = new Promise<void>((resolve) => servers.once('exit', () => resolve()))
   const teardown = async () => {
-    await Promise.all([worker.stop(), stub.stop()])
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    if (servers.connected) servers.disconnect()
+    await stopped
   }
-  try {
-    await stub.ready(`${workos}/__stub/state`, 10_000)
-    await worker.ready(`${issuer}/.well-known/jwks.json`, 60_000)
-  } catch (err) {
+  const ready = await Promise.race([
+    new Promise<true>((resolve) => servers.once('message', () => resolve(true))),
+    stopped.then(() => 'stopped' as const),
+    new Promise<string>((resolve) => setTimeout(resolve, 60_000, 'was not ready in 60 s').unref()),
+  ])
+  if (ready !== true) {
     await teardown()
-    throw err
+    rmSync(tmp, { recursive: true, force: true })
+    throw new Error(`the local issuer ${ready}:\n${log}`)
   }
-  project.provide('issuer', issuer)
-  project.provide('workos', workos)
+  project.provide('issuer', `http://localhost:${port}`)
+  project.provide('workos', `http://127.0.0.1:${stubPort}`)
   project.provide('tmp', tmp)
   return teardown
 }

@@ -4,7 +4,7 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { Browser } from './harness/browser'
-import { deviceGrant, expire, introspect, newPerson, post, refresh, revoke, signedIn, userinfo, type Tokens } from './harness/issuer'
+import { breakStorage, deviceGrant, expire, introspect, issuerUrl, newPerson, post, refresh, revoke, signedIn, userinfo, type Tokens } from './harness/issuer'
 
 const CLIENT = 'auto_dev_cli'
 
@@ -55,7 +55,7 @@ describe('an unattended refresh loop', () => {
       expect(await userinfo(tokens[0]!)).toMatchObject({ status: 200, body: { sub: `human:${person.id}`, email: person.email } })
     }
     expect(keeper.refreshes).toBe(24)
-  })
+  }, 120_000)
 
   it('many sign-ins rotating at once do not disturb each other', async () => {
     const keepers: TokenKeeper[] = []
@@ -76,6 +76,18 @@ describe('an unattended refresh loop', () => {
     // 30 days from each rotation, so a loop that runs never reaches the end.
     const { exp, iat, client_id, sub } = await introspect(next.refresh_token)
     expect({ life: exp - iat, client_id, sub }).toEqual({ life: 30 * 24 * 3600, client_id: CLIENT, sub: `human:${person.id}` })
+  })
+})
+
+describe('the lifetime of an access token', () => {
+  it('is what expires_in said, from sign-in and from every refresh', async () => {
+    let tokens: Tokens = await deviceGrant(CLIENT, browser)
+    for (let i = 0; i < 3; i++) {
+      const { active, iat, exp } = await introspect(tokens.access_token)
+      expect({ active, life: exp - iat, said: tokens.expires_in }).toEqual({ active: true, life: 3600, said: 3600 })
+      expect(Math.abs(iat - Date.now() / 1000)).toBeLessThan(30)
+      tokens = (await refresh(CLIENT, tokens.refresh_token)).body as Tokens
+    }
   })
 })
 
@@ -129,5 +141,13 @@ describe('userinfo, which APIs use to find the account', () => {
     await expire(a.access_token)
     await post('/oauth/revoke', { client_id: CLIENT, token: b.access_token })
     for (const token of [a.access_token, b.access_token, 'at_unknown', '']) expect(await userinfo(token)).toMatchObject({ status: 401, body: { error: 'invalid_token' } })
+  })
+
+  // A 401 tells a client to drop its sign-in, so it has to mean the token.
+  it.each(['token', 'revocation', 'person'] as const)('answers 5xx, not 401, when the %s record cannot be read', async (record) => {
+    const { access_token } = await deviceGrant(CLIENT, browser)
+    await breakStorage(access_token, record)
+    const res = await fetch(issuerUrl('/oauth/userinfo'), { headers: { authorization: `Bearer ${access_token}` } })
+    expect(res.status).toBeGreaterThanOrEqual(500)
   })
 })

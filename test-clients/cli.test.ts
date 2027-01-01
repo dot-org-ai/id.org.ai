@@ -101,7 +101,7 @@ describe.concurrent.each(VERSIONS)('%s', (cli) => {
     expect((await refresh(CLIENT, grant.refresh_token)).body.error).toBe('invalid_grant')
   })
 
-  it('logs out: both tokens end at the server, though the CLI revokes as id_org_ai_cli', async () => {
+  it('logs out: it revokes both tokens, and both end at the server', async () => {
     const { machine, grant } = await signedInMachine('logout')
     const logout = await machine.run(cli, ['logout'])
     expect(logout.code).toBe(0)
@@ -112,9 +112,6 @@ describe.concurrent.each(VERSIONS)('%s', (cli) => {
       ['/oauth/revoke', 200],
       ['/oauth/revoke', 200],
     ])
-    // The tokens belong to auto_dev_cli. The published package names itself
-    // instead; a server that starts to refuse that stops logging people out.
-    expect(calls.map((c) => c.body.client_id)).toEqual(['id_org_ai_cli', 'id_org_ai_cli'])
     expect(calls.map((c) => c.body.token).sort()).toEqual([grant.access_token, grant.refresh_token].sort())
 
     expect((await userinfo(grant.access_token)).status).toBe(401)

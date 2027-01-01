@@ -61,11 +61,8 @@ describe('API keys, where id.org.ai issues its own', () => {
   })
 })
 
-// Pinned, not endorsed. The worker calls POST and GET https://api.workos.com/api_keys,
-// which WorkOS does not have (its keys live under /organizations/{id}/api_keys),
-// and validates with a field WorkOS does not read. The stub answers as WorkOS
-// documents, so these flip when the calls are corrected.
-describe('API keys, where WorkOS issues them (as in production)', () => {
+// Pinned, not endorsed: how the routes answer with the stub's WorkOS API keys.
+describe('API keys, with WorkOS configured', () => {
   it('today: a signed-in person cannot create a key (403), and listing answers 500', async () => {
     const browser = await signedIn((await newPerson('wkeys')).email)
     const person = asBrowser(browser)

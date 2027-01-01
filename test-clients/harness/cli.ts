@@ -31,13 +31,22 @@ export interface Call {
   status: number
 }
 
+/** Output fit for a CI log: no tokens, codes or keys, not even local ones. */
+const redact = (text: string) => text.replace(/\b(at|rt|ses|dc|sk|hly_sk|oai)_[\w-]+/g, '$1_[redacted]').replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]*/g, '[redacted JWT]').replace(/\b[A-Z0-9]{4}-[A-Z0-9]{4}\b/g, '[redacted code]')
+
+export interface RunOptions {
+  /** The exit code this command should have. Any other fails the test, with the CLI's output. */
+  code?: number
+  onOutput?: (output: string) => void
+}
+
 /** One person's machine: the home folder every CLI on it shares. */
 export class Machine {
   readonly home = mkdtempSync(join(inject('tmp'), 'home-'))
   readonly files = [join(this.home, '.id.org.ai', 'token'), join(this.home, '.oauth.do', 'token')]
   private readonly callLog = join(this.home, 'calls.jsonl')
 
-  async run(cli: Cli, args: string[], onOutput?: (output: string) => void): Promise<{ code: number | null; output: string }> {
+  async run(cli: Cli, args: string[], { code: expected = 0, onOutput }: RunOptions = {}): Promise<{ code: number | null; output: string }> {
     const child = spawn(process.execPath, [CLIS[cli], ...args], {
       cwd: this.home,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -65,24 +74,27 @@ export class Machine {
         onOutput?.(text())
       })
     }
-    const late = setTimeout(() => child.kill('SIGKILL'), 20_000)
-    const code = await new Promise<number | null>((resolve, reject) => {
+    const late = setTimeout(() => child.kill('SIGKILL'), 45_000)
+    const [code, signal] = await new Promise<[number | null, string | null]>((resolve, reject) => {
       child.once('error', reject)
-      child.once('close', resolve)
+      child.once('close', (...how) => resolve(how))
     })
     clearTimeout(late)
+    if (code !== expected) throw new Error(`${cli} ${args.join(' ')} exited with ${code ?? signal}, not ${expected}:\n${redact(text())}\nIts requests: ${this.calls().map((c) => `${c.method} ${c.path} ${c.status}`).join(', ') || 'none'}`)
     return { code, output: text() }
   }
 
   /** `login`, with the person deciding in their browser as soon as the link is printed. */
   async login(cli: Cli, browser: Browser, decision: 'approve' | 'deny' = 'approve') {
     let decided: Promise<void> | undefined
-    const result = await this.run(cli, ['login'], (output) => {
+    const code = decision === 'approve' ? 0 : 1
+    const onOutput = (output: string) => {
       const link = output.match(/http:\/\/localhost:\d+\/device\?code=[A-Z0-9]{4}-[A-Z0-9]{4}/)?.[0]
       // A rejection here is reported below, after the CLI has stopped.
       if (link && !decided) (decided = browser.decideDevice(link, decision)).catch(() => {})
-    })
-    if (!decided) throw new Error(`${cli} printed no device link:\n${result.output}`)
+    }
+    const result = await this.run(cli, ['login'], { code, onOutput })
+    if (!decided) throw new Error(`${cli} printed no device link:\n${redact(result.output)}`)
     await decided
     return result
   }

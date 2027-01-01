@@ -16,6 +16,10 @@ if (!TEST_ISSUER || !TEST_HOME || realpathSync(homedir()) !== realpathSync(TEST_
   process.exit(97)
 }
 
+// Stop with the test run, however that ends, so nothing writes to its temp folder afterwards.
+const parent = process.ppid
+setInterval(() => process.ppid !== parent && process.exit(98), 100).unref()
+
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
 
 // Below every HTTP library: no connection leaves this machine.

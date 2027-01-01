@@ -26,7 +26,7 @@ describe.concurrent('one token file, three CLIs', () => {
       expect((await machine.run(ID, ['token'])).output.trim()).toBe(accessToken)
       expect((await machine.run(OAUTH, ['token'])).output.trim()).toBe(accessToken)
     }
-  })
+  }, 120_000) // three logins, each waiting out a five-second poll
 
   it('the last login wins, and the earlier grant still works at the server', async () => {
     const person = await newPerson('last')

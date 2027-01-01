@@ -59,6 +59,12 @@ export async function expire(token: string): Promise<void> {
   if (!res.ok) throw new Error(`expire: ${await res.text()}`)
 }
 
+/** Make the issuer's storage fail for one record behind an access token. */
+export async function breakStorage(token: string, record: 'token' | 'revocation' | 'person'): Promise<void> {
+  const res = await fetch(issuerUrl('/__test/break-storage'), { method: 'POST', body: JSON.stringify({ token, record }) })
+  if (!res.ok) throw new Error(`breakStorage: ${await res.text()}`)
+}
+
 /** A device grant without a CLI's five-second poll: approve first, then collect. */
 export async function deviceGrant(clientId: string, browser: Browser): Promise<Tokens> {
   const { body: device } = await post('/oauth/device', { client_id: clientId, scope: 'openid profile email' })

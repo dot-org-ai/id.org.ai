@@ -1,15 +1,21 @@
 /**
- * A small MCP server that trusts the local issuer the way mcp.auto.dev does:
- * it publishes RFC 9728 metadata naming the issuer, hands the bearer token to
- * an API that checks it with userinfo, and only tells the client it is signed
- * out (401 invalid_token) when the API refused the token AND the issuer itself
- * says the token is no good. An issuer it cannot reach proves nothing.
+ * A small MCP resource server for the local issuer: RFC 9728 metadata, bearer
+ * tokens checked with introspection and userinfo, and a resource server that
+ * treats an unreachable issuer as unknown, not signed out.
+ *
+ * Its audience is its /mcp address or its bare origin, and it can stand in
+ * front of the issuer as an OAuth proxy: then clients find the OAuth endpoints
+ * on this server, which names itself as the resource when it passes them on.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 
+export interface Shape {
+  audience?: 'path' | 'origin'
+  proxy?: boolean
+}
 export type Outage = 'unreachable' | 'error-page'
 
 export class ResourceServer {
@@ -20,10 +26,18 @@ export class ResourceServer {
   private http!: Server
   origin!: string
 
-  constructor(private readonly issuer: string) {}
+  constructor(
+    private readonly issuer: string,
+    private readonly shape: Shape = {},
+  ) {}
 
   get url() {
     return `${this.origin}/mcp`
+  }
+
+  /** What tokens for this server are bound to. */
+  get resource() {
+    return this.shape.audience === 'origin' ? this.origin : this.url
   }
 
   async start(): Promise<this> {
@@ -76,16 +90,34 @@ export class ResourceServer {
     const res = await this.ask('/oauth/introspect', { method: 'POST', body: new URLSearchParams({ token }) }).catch(() => undefined)
     if (!res?.ok) return false
     const { active, aud } = (await res.json()) as { active: boolean; aud?: string }
-    return active && aud !== this.url
+    return active && aud !== this.resource
+  }
+
+  /** The OAuth proxy: sign-in is a redirect to the issuer, everything else is passed through. */
+  private async proxy(req: IncomingMessage, url: URL, res: ServerResponse): Promise<void> {
+    if (url.pathname === '/oauth/authorize') {
+      const to = new URL(url.pathname + url.search, this.issuer)
+      to.searchParams.set('resource', this.resource)
+      res.writeHead(302, { location: to.href }).end()
+      return
+    }
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(chunk as Buffer)
+    const answer = await this.ask(url.pathname, { method: req.method, headers: { 'content-type': req.headers['content-type'] ?? '' }, ...(req.method === 'POST' && { body: Buffer.concat(chunks) }) })
+    let body = await answer.text()
+    if (url.pathname.startsWith('/.well-known/')) body = body.replaceAll(`"${this.issuer}`, `"${this.origin}`)
+    res.writeHead(answer.status, { 'content-type': answer.headers.get('content-type') ?? 'text/plain' }).end(body)
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const { pathname } = new URL(req.url!, this.origin)
+    const url = new URL(req.url!, this.origin)
+    const { pathname } = url
     if (pathname.startsWith('/.well-known/oauth-protected-resource')) {
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ resource: this.url, authorization_servers: [this.issuer], scopes_supported: ['openid', 'profile', 'email', 'offline_access'], bearer_methods_supported: ['header'] }))
+      res.end(JSON.stringify({ resource: this.resource, authorization_servers: [this.shape.proxy ? this.origin : this.issuer], scopes_supported: ['openid', 'profile', 'email', 'offline_access'], bearer_methods_supported: ['header'] }))
       return
     }
+    if (this.shape.proxy && /^\/(oauth\/|\.well-known\/oauth-authorization-server$)/.test(pathname)) return this.proxy(req, url, res)
     if (pathname !== '/mcp') {
       res.writeHead(404).end()
       return

@@ -50,13 +50,13 @@ class Host implements OAuthClientProvider {
   }
 
   /** Connect with what is stored. Throws UnauthorizedError when the person must sign in. */
-  async connect(url = server.url): Promise<Client> {
+  async connect(at: ResourceServer | string = server): Promise<Client> {
     const client = new Client({ name: 'regression', version: '1.0.0' })
-    const from = server.statuses.length
-    await client.connect(new StreamableHTTPClientTransport(new URL(url), { authProvider: this }))
+    const from = typeof at === 'string' ? 0 : at.statuses.length
+    await client.connect(new StreamableHTTPClientTransport(new URL(typeof at === 'string' ? at : at.url), { authProvider: this }))
     // The SDK then opens its event stream in the background, which this server
     // does not offer (405). Wait for that, so no test races it.
-    await vi.waitFor(() => expect(server.statuses.slice(from)).toContain(405), { timeout: 10_000 })
+    if (typeof at !== 'string') await vi.waitFor(() => expect(at.statuses.slice(from)).toContain(405), { timeout: 10_000 })
     return client
   }
 
@@ -176,7 +176,7 @@ describe('the audience of an MCP sign-in', () => {
     const other = await new ResourceServer(inject('issuer')).start()
     try {
       const host = new Host(HOSTED)
-      await expect(host.connect(other.url)).rejects.toThrow(UnauthorizedError)
+      await expect(host.connect(other)).rejects.toThrow(UnauthorizedError)
       await host.finish(await signedIn((await newPerson('mcp-aud')).email), other.url)
       const { access_token, refresh_token } = host.saved!
       const call = (url: string) => fetch(url, { method: 'POST', headers: { authorization: `Bearer ${access_token}` } }).then((r) => r.status)
@@ -190,6 +190,34 @@ describe('the audience of an MCP sign-in', () => {
       expect(await introspect(next.body.access_token)).toMatchObject({ active: true, aud: other.url })
     } finally {
       await other.stop()
+    }
+  })
+
+  it.each([
+    { how: 'straight to the issuer', proxy: false },
+    { how: 'through an OAuth proxy on the resource server', proxy: true },
+  ])('a resource named by its bare origin: signs in and refreshes $how', async ({ proxy }) => {
+    const bare = await new ResourceServer(inject('issuer'), { audience: 'origin', proxy }).start()
+    try {
+      const person = await newPerson('mcp-origin')
+      const host = new Host(HOSTED)
+      await expect(host.connect(bare)).rejects.toThrow(UnauthorizedError)
+      expect(host.asked!.origin).toBe(proxy ? bare.origin : inject('issuer'))
+      if (proxy) host.asked = new URL((await fetch(host.asked!, { redirect: 'manual' })).headers.get('location')!)
+      await host.finish(await signedIn(person.email), bare.url)
+      const client = await host.connect(bare)
+      expect(await whoami(client)).toEqual({ error: false, text: person.email })
+
+      const { aud } = await introspect(host.saved!.access_token)
+      expect(aud).toBe(bare.origin) // exactly: no trailing slash
+      const old = host.saved!
+      await expire(old.access_token)
+      expect(await whoami(client)).toEqual({ error: false, text: person.email })
+      expect(host.saved!.refresh_token).not.toBe(old.refresh_token)
+      expect(await introspect(host.saved!.access_token)).toMatchObject({ active: true, aud })
+      expect(host.invalidated).toEqual([])
+    } finally {
+      await bare.stop()
     }
   })
 
