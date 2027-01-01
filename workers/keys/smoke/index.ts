@@ -1,0 +1,45 @@
+/** The README's worked example against a real issuer. Answers 200 if every step is right, or 500 naming the first wrong one. */
+import type { IdentityKeys } from '../index'
+
+const DAY = 24 * 60 * 60 * 1000
+
+export async function smoke(keys: Service<IdentityKeys>): Promise<string[]> {
+  const passed: string[] = []
+  const expect = (step: string, got: unknown, want: Record<string, unknown>) => {
+    const actual = got as Record<string, unknown>
+    // Never print what came back: it can hold a key.
+    for (const [name, value] of Object.entries(want)) if (actual[name] !== value) throw new Error(`${step}: wrong ${name}`)
+    passed.push(step)
+  }
+  const startup = 'https://smoke.example.com'
+  const request = { startup, claimWithinSeconds: 86400, ip: '192.0.2.1', requestId: `${crypto.randomUUID()}${crypto.randomUUID()}` }
+  const first = await keys.register(request)
+  expect('register', first, { ok: true })
+  const r = await keys.register(request)
+  expect('the same request id keeps the identity', r, { ok: true, id: (first as { id?: string }).id })
+  if (!first.ok || !r.ok) throw new Error('register: refused')
+  expect('the replaced key is unknown', await keys.verify({ key: first.key, startup }), { valid: false, reason: 'unknown' })
+  expect('verify', await keys.verify({ key: r.key, startup }), { valid: true, id: r.id, level: 'key', expiresAt: r.expiresAt })
+  expect('a used request id is refused', await keys.register(request), { ok: false, reason: 'request_used' })
+  expect('wrong startup', await keys.verify({ key: r.key, startup: 'https://other.example.com' }), { valid: false, reason: 'wrong_startup' })
+
+  const purchasedAt = Date.now()
+  const event = { eventId: crypto.randomUUID(), env: 'test', startup, identityId: r.id, purchaseId: 'smoke', offer: 'year', revision: 1, purchasedAt, expiresAt: purchasedAt + 365 * DAY }
+  expect('purchase', await keys.applyPurchase(event), { ok: true, expiresAt: event.expiresAt })
+  expect('purchase again', await keys.applyPurchase(event), { ok: true, expiresAt: event.expiresAt })
+  expect('same event, other contents', await keys.applyPurchase({ ...event, expiresAt: event.expiresAt + 1 }), { ok: false, reason: 'event_conflict' })
+  expect('the key now has the bought expiry', await keys.verify({ key: r.key, startup }), { valid: true, expiresAt: event.expiresAt })
+  expect('revoke', await keys.revoke({ identityId: r.id, keyId: r.keyId }), { ok: true })
+  expect('a revoked key', await keys.verify({ key: r.key, startup }), { valid: false, reason: 'revoked' })
+  return passed
+}
+
+export default {
+  async fetch(_request, env) {
+    try {
+      return Response.json({ ok: true, passed: await smoke(env.KEYS) })
+    } catch (err) {
+      return Response.json({ ok: false, error: err instanceof Error ? err.message : 'failed' }, { status: 500 })
+    }
+  },
+} satisfies ExportedHandler<{ KEYS: Service<IdentityKeys> }>

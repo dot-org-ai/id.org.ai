@@ -1,0 +1,35 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  // Test identity issuer: agents register, get a key for one startup, and a
+  // person claims them through GitHub. See README.md. Test only: there is no
+  // production config, route or custom domain here.
+  "name": "test-identity-keys",
+  "account_id": "b6641681fe423910342b9ffa1364c76d",
+  "main": "index.ts",
+  "compatibility_date": "2026-01-25",
+
+  // GitHub Actions must reach POST /api/claim. Everything else is RPC over a
+  // service binding to the `IdentityKeys` entrypoint.
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+
+  "vars": {
+    "ENV": "test",
+    // Public address of this Worker, and the audience a GitHub token must name.
+    "ISSUER": "https://test-identity-keys.dotdo.workers.dev",
+    "IP_LIMIT_PER_HOUR": "10",
+    "NETWORK_LIMIT_PER_HOUR": "100",
+    "MAX_UNCLAIMED_PER_STARTUP": "1000",
+    "MAX_UNCLAIMED": "5000"
+  },
+
+  "durable_objects": {
+    "bindings": [
+      { "name": "IDENTITIES", "class_name": "IdentityObject" },
+      { "name": "GATE", "class_name": "RegistrationGate" },
+      { "name": "FIRST", "class_name": "FirstWrite" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["IdentityObject", "RegistrationGate", "FirstWrite"] }]
+}
