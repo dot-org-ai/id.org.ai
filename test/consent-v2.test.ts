@@ -164,6 +164,36 @@ describe('consent v2: /oauth/authorize renders the new screens', () => {
     expect(fields.csrf).toBe(csrf)
   })
 
+  it('a Cursor client at its native callback gets a consent form whose redirect the CSP allows', async () => {
+    const cookies = await signIn('user_01CONSENT_CURSOR')
+    const cursor = 'cursor://anysphere.cursor-mcp/oauth/callback'
+    const reg = await SELF.fetch(`${BASE}/oauth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Cursor',
+        redirect_uris: [cursor, 'https://www.cursor.com/agents/mcp/oauth/callback', 'http://localhost:8787/callback'],
+        token_endpoint_auth_method: 'none',
+      }),
+    })
+    expect(reg.status).toBe(201)
+    const { client_id } = (await reg.json()) as { client_id: string }
+    const page = await SELF.fetch(authorizeUrl(client_id, cursor, await challenge()), { redirect: 'manual', headers: { cookie: cookieHeader(cookies) } })
+    expect(page.status).toBe(200)
+    // cursor:// has no origin; the POST's 302 to it needs the scheme in form-action.
+    expect(page.headers.get('content-security-policy')).toContain("form-action 'self' cursor:;")
+  })
+
+  it('a DCR client whose redirect host is on the verified list is verified as that host: never its registered name or logo', () => {
+    const client = { id: 'cid_listed', name: 'Your Bank', logo: 'https://evil.example/bank.png', redirectUris: ['https://chatgpt.com/cb'], grantTypes: ['authorization_code'], responseTypes: ['code'], scopes: [], trusted: false, tokenEndpointAuthMethod: 'none', createdAt: 0 }
+    const input = { client, redirectUri: 'https://chatgpt.com/cb', scopes: ['openid'], identityId: 'unused' } as unknown as Parameters<typeof buildConsentViewModel>[0]
+    const listed = buildConsentViewModel({ ...input, verifiedHosts: new Set(['chatgpt.com']) })
+    expect(listed.client).toMatchObject({ verified: true, host: 'chatgpt.com', displayName: 'chatgpt.com' })
+    expect(listed.client.logoUrl).toBeUndefined()
+    const unlisted = buildConsentViewModel({ ...input, verifiedHosts: new Set(['claude.ai']) })
+    expect(unlisted.client).toMatchObject({ verified: false, displayName: 'Your Bank' })
+  })
+
   it('the route renders exactly what the screen renders from the same props', async () => {
     const cookies = await signIn('user_01CONSENT_B')
     const clientId = await register('Same props')
@@ -291,5 +321,22 @@ describe('consent v2: /oauth/authorize renders the new screens', () => {
     const c = await unlisted.text()
     expect(c).toMatch(/>app\.verified\.example wants to /)
     expect(c).not.toContain('Verified &lt;img')
+  })
+})
+
+describe('consent v2: relay origins', () => {
+  it('form-action allows chatgpt.com and platform.openai.com', async () => {
+    const cookies = await signIn('user_01CONSENT_A')
+    const redirect = 'https://chatgpt.com/connector/oauth/abc123'
+    const reg = await SELF.fetch(`${BASE}/oauth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_name: 'ChatGPT', redirect_uris: [redirect], token_endpoint_auth_method: 'none' }),
+    })
+    expect(reg.status).toBe(201)
+    const { client_id } = (await reg.json()) as { client_id: string }
+    const page = await SELF.fetch(authorizeUrl(client_id, redirect, await challenge()), { redirect: 'manual', headers: { cookie: cookieHeader(cookies) } })
+    expect(page.status).toBe(200)
+    expect(page.headers.get('content-security-policy')).toContain("form-action 'self' https://chatgpt.com https://platform.openai.com;")
   })
 })

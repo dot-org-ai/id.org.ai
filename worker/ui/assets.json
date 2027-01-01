@@ -1,12 +1,18 @@
 {
+  "ago.js": "/auth/ago.adb02d4cb4.js",
   "claim-status.js": "/auth/claim-status.bfc5007013.js",
   "code-input.js": "/auth/code-input.d3650d07ec.js",
   "copy.js": "/auth/copy.86eb66637e.js",
-  "countdown.js": "/auth/countdown.db2a412e44.js",
-  "fetch-form.js": "/auth/fetch-form.99c9f68cc1.js",
-  "gallery.css": "/auth/gallery.6b8071658f.css",
+  "countdown.js": "/auth/countdown.ccd0bfd791.js",
+  "disclose.js": "/auth/disclose.2895bd2623.js",
+  "fetch-form.js": "/auth/fetch-form.d76dc5944d.js",
+  "follow.js": "/auth/follow.d263107b97.js",
+  "gallery.css": "/auth/gallery.bea7d3e37a.css",
   "handoff.js": "/auth/handoff.56c8bbadb6.js",
   "logo.js": "/auth/logo.3167733da6.js",
-  "submit.js": "/auth/submit.3c4af40a55.js",
-  "ui.css": "/auth/ui.7f24716ffc.css"
+  "pour.js": "/auth/pour.a8136b5a1a.js",
+  "stripe-fields.js": "/auth/stripe-fields.7cd9d36a93.js",
+  "submit.js": "/auth/submit.9c8549c305.js",
+  "terms.js": "/auth/terms.e624f8fb0e.js",
+  "ui.css": "/auth/ui.35aaa0ed6d.css"
 }

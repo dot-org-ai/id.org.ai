@@ -41,7 +41,8 @@ import { seedDefaultClients } from '../../sdk/oauth/clients'
 import type { SessionData as AuthSessionData } from '../services/auth/types'
 import { refreshWorkOSAccessToken } from '../../sdk/workos'
 import { configureWorkOSBase } from '../../sdk/workos/base'
-import { isClaimedBranch } from '../../sdk/claim/policy'
+import { isClaimedBranch, isGitBranchName, isGitHubRepoName, matchClaimBinding } from '../../sdk/claim/policy'
+import type { ClaimBinding } from '../../sdk/claim/policy'
 
 // ============================================================================
 // Types — re-exported from sdk/types
@@ -59,7 +60,7 @@ export type {
 
 export type { Agent, AgentInfo, AgentStatus, AgentMode, RegisterAgentInput } from '../services/agents'
 
-import type { Identity, CapabilityLevel, ClaimStatus, IdentityType } from '../../sdk/types'
+import type { Identity, CapabilityLevel, ClaimStatus, IdentityType, BrowserSessionInput, BrowserSessionCheck, BrowserSessionRevoke, BrowserSessionRefusal } from '../../sdk/types'
 
 export interface IdentityEnv {
   // KV for sessions
@@ -81,6 +82,24 @@ export interface IdentityEnv {
 // ============================================================================
 // IdentityDO
 // ============================================================================
+
+const BROWSER_SESSION_PREFIX = 'browser-session:'
+const BROWSER_SESSION_REVOKED_PREFIX = 'browser-session-revoked:'
+const BROWSER_SESSIONS_NOT_BEFORE_PREFIX = 'browser-sessions-not-before:'
+/**
+ * The lifetime of a browser-session JWT (the worker's SESSION_TTL_SECONDS,
+ * which signs it). A revocation kept by token hash must outlive the token, so
+ * the two change together.
+ */
+const BROWSER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
+interface BrowserSessionRecord {
+  identityId: string
+  createdAt: number
+  /** Epoch ms; the JWT's `exp`. */
+  expiresAt: number
+  revokedAt?: number
+}
 
 export class IdentityDO extends DurableObject<IdentityEnv> {
   readonly ns = 'https://id.org.ai'
@@ -257,6 +276,10 @@ export class IdentityDO extends DurableObject<IdentityEnv> {
     githubUsername: string
     githubEmail?: string
     repo?: string
+    /** GitHub's numeric repository id (OIDC `repository_id`, webhook `repository.id`), as a string. */
+    repositoryId?: string
+    /** GitHub's numeric owner id (OIDC `repository_owner_id`, webhook `repository.owner.id`), as a string. */
+    repositoryOwnerId?: string
     branch?: string
     defaultBranch?: string
   }): Promise<{ success: boolean; identity?: Identity; error?: string }> {
@@ -270,7 +293,26 @@ export class IdentityDO extends DurableObject<IdentityEnv> {
       return { success: false, error: 'Tenant already claimed' }
     }
 
-    const claimed = isClaimedBranch(data.branch, data.defaultBranch)
+    // H1: the claim token is public once committed, so every claim must come
+    // from the repository it is bound to. The owner binds it before publishing
+    // (bindClaim); a token nobody bound is bound by the first claim that uses
+    // it (the legacy path, see ClaimBinding). A claim from any other
+    // repository, such as a workflow in an attacker's repo carrying a copied
+    // token, is refused.
+    const bindingKey = `claim-binding:${target.id}`
+    const recorded = (await this.ctx.storage.get<ClaimBinding>(bindingKey)) ?? null
+    const bound = recorded ?? (await this.legacyClaimBinding(target.id))
+    const verdict = matchClaimBinding(bound, data)
+    if (verdict === 'missing') {
+      return { success: false, error: 'Claim must come from a GitHub repository' }
+    }
+    if (verdict === 'mismatch') {
+      return { success: false, error: 'Claim token is bound to another repository' }
+    }
+
+    // GitHub's OIDC token carries no default branch; the signed webhook does,
+    // and the owner may have named it at bind time.
+    const claimed = isClaimedBranch(data.branch, data.defaultBranch ?? bound?.defaultBranch)
     const claimStatus: ClaimStatus = claimed ? 'claimed' : 'pending'
 
     const updateResult = await this.identityService.update(target.id, {
@@ -284,6 +326,20 @@ export class IdentityDO extends DurableObject<IdentityEnv> {
       return { success: false, error: updateResult.error.message }
     }
 
+    // Record the binding on first use, or turn a name-only one (pre-bound by
+    // the owner, or recovered from a legacy pending claim) into a record
+    // carrying the stable ids.
+    if (!recorded?.repositoryId) {
+      const binding: ClaimBinding = {
+        ...bound,
+        repo: data.repo ?? bound?.repo ?? '',
+        repositoryId: data.repositoryId,
+        repositoryOwnerId: data.repositoryOwnerId,
+        boundAt: bound?.boundAt ?? Date.now(),
+      }
+      await this.ctx.storage.put(bindingKey, binding)
+    }
+
     // linkAccount enforces a single account per provider. If the agent claims
     // again from a different repo before the first claim is finalised, the
     // second link is a soft no-op — we keep the original record.
@@ -293,10 +349,81 @@ export class IdentityDO extends DurableObject<IdentityEnv> {
       type: 'auth',
       displayName: data.githubUsername,
       email: data.githubEmail,
-      metadata: data.repo ? { repo: data.repo } : undefined,
+      metadata: data.repo ? { repo: data.repo, ...(data.repositoryId ? { repositoryId: data.repositoryId } : {}) } : undefined,
     })
 
     return { success: true, identity: updateResult.data }
+  }
+
+  /**
+   * Bind a tenant's claim token to the GitHub repository it will be claimed
+   * from, before the token is published (H1). The caller is the tenant itself,
+   * authenticated by its session token, which is never committed; the route
+   * (`POST /api/claim/bind`) checks that. Writes a name-only binding that the
+   * first claim from that repository upgrades to its stable ids.
+   *
+   * Re-binding is allowed only while no claim has used the token: once a claim
+   * has bound repository ids, or the tenant is pending or claimed, a different
+   * repository is refused. Binding the same repository again is a no-op apart
+   * from updating `defaultBranch`.
+   */
+  async bindClaim(data: { identityId: string; repo: string; defaultBranch?: string }): Promise<{
+    success: boolean
+    binding?: ClaimBinding
+    error?: string
+  }> {
+    if (!isGitHubRepoName(data.repo)) {
+      return { success: false, error: 'repo must be a GitHub owner/name' }
+    }
+    if (data.defaultBranch !== undefined && !isGitBranchName(data.defaultBranch)) {
+      return { success: false, error: 'defaultBranch is not a valid branch name' }
+    }
+    const target = await this.getIdentity(data.identityId)
+    if (!target || target.type !== 'tenant') {
+      return { success: false, error: 'No claimable tenant for this session' }
+    }
+    const status = target.claimStatus ?? 'unclaimed'
+    if (status === 'claimed') {
+      return { success: false, error: 'Tenant already claimed' }
+    }
+    if (status !== 'unclaimed' && status !== 'pending') {
+      return { success: false, error: `Tenant cannot be claimed (${status})` }
+    }
+
+    const bindingKey = `claim-binding:${target.id}`
+    const recorded = (await this.ctx.storage.get<ClaimBinding>(bindingKey)) ?? null
+    const bound = recorded ?? (await this.legacyClaimBinding(target.id))
+    const sameRepo = !!bound && bound.repo.toLowerCase() === data.repo.toLowerCase()
+    const used = !!bound?.repositoryId || status !== 'unclaimed'
+    if (bound && !sameRepo && used) {
+      return { success: false, error: 'Claim token is bound to another repository' }
+    }
+
+    const binding: ClaimBinding =
+      bound && sameRepo
+        ? { ...bound, defaultBranch: data.defaultBranch ?? bound.defaultBranch }
+        : { repo: data.repo, defaultBranch: data.defaultBranch, preBound: true, boundAt: Date.now() }
+    if (binding.defaultBranch === undefined) delete binding.defaultBranch
+    await this.ctx.storage.put(bindingKey, binding)
+    return { success: true, binding }
+  }
+
+  /**
+   * A claim left pending before claim bindings existed has no binding record,
+   * but its linked GitHub account names the repo it came from. Treat that as
+   * a name-only binding so the copied-token attack is closed for it too.
+   */
+  private async legacyClaimBinding(identityId: string): Promise<ClaimBinding | null> {
+    const linked = await this.identityService.getLinkedAccount(identityId, 'github')
+    if (!linked.success) return null
+    const repo = linked.data.metadata?.repo
+    if (typeof repo !== 'string' || !repo) return null
+    const repositoryId = linked.data.metadata?.repositoryId
+    return {
+      repo,
+      repositoryId: typeof repositoryId === 'string' && repositoryId ? repositoryId : undefined,
+      boundAt: linked.data.linkedAt,
+    }
   }
 
   // ─── Claim Token Verification ────────────────────────────────────────
@@ -375,6 +502,8 @@ export class IdentityDO extends DurableObject<IdentityEnv> {
 
     // Session cleanup delegated to SessionService (Phase 6)
     const sessionCount = await this.sessionService.deleteAllForIdentity(id)
+    // And every browser session (`auth` cookie JWT), with or without a sid.
+    await this.revokeAllBrowserSessions(id)
 
     // Stats counting stays in DO (cross-domain concern)
     const entityEntries = await this.ctx.storage.list({ prefix: `entity:${id}:` })
@@ -388,6 +517,90 @@ export class IdentityDO extends DurableObject<IdentityEnv> {
         sessions: sessionCount,
       },
       expiresAt: result.data.frozenAt! + 30 * 24 * 60 * 60 * 1000,
+    }
+  }
+
+  // ─── Browser Sessions (the `auth` cookie JWT) ──────────────────────────
+  //
+  // Each session JWT /api/callback signs carries a `sid`; its record lives
+  // here, in the Person's own DO. Logout revokes one record, freeze revokes
+  // them all, and every verification asks checkBrowserSession. A JWT minted
+  // before sids existed has no record: it is accepted until it expires
+  // unless logout listed its hash or freeze moved the not-before line past
+  // its `iat`. DO storage has no TTL, so expired rows are swept on write.
+
+  async putBrowserSession(input: BrowserSessionInput): Promise<void> {
+    const key = `${BROWSER_SESSION_PREFIX}${input.sid}`
+    const existing = await this.ctx.storage.get<BrowserSessionRecord>(key)
+    // An org switch re-signs the same session: extend it, never revive one.
+    if (existing && (existing.identityId !== input.identityId || existing.revokedAt)) return
+    const now = Date.now()
+    await this.ctx.storage.put(key, {
+      identityId: input.identityId,
+      createdAt: existing?.createdAt ?? now,
+      expiresAt: input.expiresAt,
+    } satisfies BrowserSessionRecord)
+    await this.sweepBrowserSessions(now)
+  }
+
+  async checkBrowserSession(input: BrowserSessionCheck): Promise<{ valid: boolean; reason?: BrowserSessionRefusal }> {
+    const identity = (await this.ctx.storage.get(`identity:${input.identityId}`)) as { frozen?: unknown } | undefined
+    if (identity?.frozen === true) return { valid: false, reason: 'frozen' }
+    const now = Date.now()
+    if (input.sid) {
+      const rec = await this.ctx.storage.get<BrowserSessionRecord>(`${BROWSER_SESSION_PREFIX}${input.sid}`)
+      if (!rec || rec.identityId !== input.identityId) return { valid: false, reason: 'unknown' }
+      if (rec.revokedAt) return { valid: false, reason: 'revoked' }
+      if (rec.expiresAt <= now) return { valid: false, reason: 'expired' }
+      return { valid: true }
+    }
+    const notBefore = (await this.ctx.storage.get(`${BROWSER_SESSIONS_NOT_BEFORE_PREFIX}${input.identityId}`)) as number | undefined
+    if (typeof notBefore === 'number' && (typeof input.iat !== 'number' || input.iat * 1000 <= notBefore)) {
+      return { valid: false, reason: 'revoked' }
+    }
+    if (input.tokenHash && (await this.ctx.storage.get(`${BROWSER_SESSION_REVOKED_PREFIX}${input.tokenHash}`))) {
+      return { valid: false, reason: 'revoked' }
+    }
+    return { valid: true }
+  }
+
+  async revokeBrowserSession(input: BrowserSessionRevoke): Promise<void> {
+    const now = Date.now()
+    if (input.sid) {
+      const key = `${BROWSER_SESSION_PREFIX}${input.sid}`
+      const rec = await this.ctx.storage.get<BrowserSessionRecord>(key)
+      if (rec && rec.identityId === input.identityId && !rec.revokedAt) {
+        await this.ctx.storage.put(key, { ...rec, revokedAt: now } satisfies BrowserSessionRecord)
+      }
+      return
+    }
+    if (input.tokenHash) {
+      const expiresAt = typeof input.expiresAt === 'number' ? input.expiresAt : now + BROWSER_SESSION_TTL_MS
+      await this.ctx.storage.put(`${BROWSER_SESSION_REVOKED_PREFIX}${input.tokenHash}`, { expiresAt })
+    }
+  }
+
+  async revokeAllBrowserSessions(identityId: string): Promise<{ revoked: number }> {
+    const now = Date.now()
+    // Pre-sid JWTs: everything signed up to now is refused, even after unfreeze.
+    await this.ctx.storage.put(`${BROWSER_SESSIONS_NOT_BEFORE_PREFIX}${identityId}`, now)
+    const rows = await this.ctx.storage.list<BrowserSessionRecord>({ prefix: BROWSER_SESSION_PREFIX })
+    let revoked = 0
+    for (const [key, rec] of rows) {
+      if (rec.identityId !== identityId || rec.revokedAt) continue
+      await this.ctx.storage.put(key, { ...rec, revokedAt: now } satisfies BrowserSessionRecord)
+      revoked++
+    }
+    return { revoked }
+  }
+
+  /** Delete session rows and revoked-token hashes whose JWT has expired anyway. */
+  private async sweepBrowserSessions(now: number): Promise<void> {
+    for (const prefix of [BROWSER_SESSION_PREFIX, BROWSER_SESSION_REVOKED_PREFIX]) {
+      const rows = await this.ctx.storage.list<{ expiresAt?: number }>({ prefix })
+      const stale = [...rows].filter(([, v]) => typeof v?.expiresAt === 'number' && v.expiresAt <= now).map(([k]) => k)
+      // storage.delete takes at most 128 keys per call.
+      for (let i = 0; i < stale.length; i += 128) await this.ctx.storage.delete(stale.slice(i, i + 128))
     }
   }
 

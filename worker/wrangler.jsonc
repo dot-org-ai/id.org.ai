@@ -44,26 +44,32 @@
     // (no scheme, no path) whose redirect_uri is accepted under the canonical
     // shared client_id `cid_trusted_account_v1` without per-app DCR.
     // Trust comes from the domain being in the same Cloudflare account.
-    "TRUSTED_ACCOUNT_DOMAINS": "startup.games",
+    // pitch.startups.studio and its preview (Nathan, 2026-10-24/27): the Fund I deck asks for the email or Google on
+    // its own page; id.org.ai shows no picker and no consent, only the code screen for email (WorkOS sends the code).
+    "TRUSTED_ACCOUNT_DOMAINS": "startup.games,pitch.startups.studio,pitch-startups-studio-preview.metad.workers.dev",
 
     // ── Sign-in / sign-out destinations (worker/utils/relying-parties.ts) ──
     // /login?continue= and /logout?return_url= accept relative paths, this
-    // worker's own origins, TRUSTED_ACCOUNT_DOMAINS, registered OAuth clients'
-    // redirect origins, and these hosts (`*.` = any subdomain):
+    // worker's own origins and the request's own origin, TRUSTED_ACCOUNT_DOMAINS,
+    // the exact redirect_uris of a trusted (seeded) client named by client_id,
+    // and these first-party hosts (`*.` = any subdomain). Never a
+    // self-registered client's redirect origin (registration is open; H3).
     //   *.dotdo.workers.dev — this account's workers.dev subdomain (sdb signs
     //                         in and out through id.org.ai from there)
     //   management.studio   — /signin/oauth/:provider continues to its
     //                         /api/auth/callback
-    "LOGIN_CONTINUE_HOSTS": "management.studio,*.dotdo.workers.dev",
-    // `report` follows a target outside that policy (the pre-policy
-    // behaviour) and logs login.continue.unlisted / logout.return.unlisted
-    // with its host. Estate callers that reach id.org.ai over the AUTH_HTTP
-    // service binding with an absolute continue on their own custom hostname
-    // (startup-builder's `site` worker on the workers.do zone) are not
-    // enumerable in advance. Switch to `enforce` once the unlisted log is
-    // empty or every host in it is listed above. POST /api/magic-link always
-    // enforces.
-    "LOGIN_CONTINUE_POLICY": "report",
+    //   api.sb, mcp.sb      — api.sb's /logout?everywhere returns to its own
+    //                         origin through /logout?return_url=
+    // An estate site that continues to its own host from another origin is
+    // added here: a reviewable one-line change.
+    "LOGIN_CONTINUE_HOSTS": "management.studio,*.dotdo.workers.dev,api.sb,mcp.sb",
+    // `enforce`: anything outside that policy falls back to /dash/profile
+    // (sign-in) or / (sign-out) and is logged as login.continue.refused /
+    // logout.return.refused with its host. `report` is a break-glass only: it
+    // follows any syntactically safe https target (an open redirect, H3) and
+    // logs it as *.unlisted. POST /api/magic-link and the new screens always
+    // enforce.
+    "LOGIN_CONTINUE_POLICY": "enforce",
     // OAuth clients that may call POST /api/magic-link (comma-separated
     // client ids). Registration is open, so any other registered client is
     // refused (403). Workers in this account call the RPC method
@@ -75,9 +81,15 @@
     // Escape hatch: "1" restores the old unauthenticated /admin-portal,
     // /fga/* and /pipes/* if an unknown estate caller breaks. "0" is secure.
     "LEGACY_OPEN_WORKOS_ROUTES": "0",
-    // CIMD client hosts shown as verified on consent (D3), comma-separated.
-    // Nathan approved the deployed Studio pitch app on 2026-10-05. Exact production host only.
-    "VERIFIED_CLIENT_HOSTS": "pitch.startups.studio",
+    // Client hosts shown as verified on consent (D3), comma-separated: a CIMD client's own host,
+    // or a registered (DCR) client's redirect host.
+    // Nathan approved the deployed Studio pitch app on 2026-10-05. Chris Risner approved
+    // claude.ai (Claude's connector, which signs people in to mcp.auto.dev) on 2026-11-16.
+    // Chris Risner approved chatgpt.com (ChatGPT's connector, same job) on 2026-11-25. It registers
+    // itself (DCR): it is verified by its redirect host, and consent names it by that host, never
+    // by the name it registered.
+    // Exact production hosts only.
+    "VERIFIED_CLIENT_HOSTS": "pitch.startups.studio,claude.ai,chatgpt.com",
     // "1": step up before granting act permissions (sb:do) on a sign-in older
     // than 10 minutes. /step-up arrives in phase 9; keep "0" until then.
     "FEATURE_STEP_UP": "0",

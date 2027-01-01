@@ -17,7 +17,8 @@ import { Resend, ResendForm } from '../components/Resend'
 export type EmailCodeError = 'wrong-code' | 'too-many-tries'
 
 export interface EmailCodeProps {
-  app: { name: string; tile: TileContent }
+  /** The app that sent the person here (its own sign-in page): the connector ends at its tile. */
+  app?: { name: string; tile: TileContent }
   /** Shown in full: it's the person's own address. */
   email: string
   expiresInMinutes: number
@@ -33,11 +34,18 @@ export interface EmailCodeProps {
   /** Seconds until a new code can be sent (the send budget, B4). */
   resendIn: number
   error?: EmailCodeError
+  /**
+   * The email carries a link to this page (8a). False while WorkOS sends the
+   * email, which holds only the code: then the "open the link" note is left out.
+   */
+  linkInEmail?: boolean
   /** Gallery only: draw this box focused (the mock shows the 5th). */
   focusIndex?: number
 }
 
 const ORG: TileContent = { kind: 'org' }
+/** Without a known app, the connector ends at the inbox the code went to. */
+const MAIL: TileContent = { kind: 'icon', icon: 'mail' }
 const ERROR_ID = 'code-error'
 const RESEND_FORM = 'resend'
 
@@ -65,12 +73,12 @@ export function EmailCode(p: EmailCodeProps): JSX.Element {
                   Verify
                 </Button>
               </Actions>
-              <FootNote icon="mail">Or open the link in the email on this device.</FootNote>
+              {p.linkInEmail === false ? null : <FootNote icon="mail">Or open the link in the email on this device.</FootNote>}
             </CardFoot>
           }
         >
           <CardHead
-            connector={<Connector left={ORG} right={p.app.tile} />}
+            connector={<Connector left={ORG} right={p.app?.tile ?? MAIL} />}
             title="Check your email"
             description={
               <>

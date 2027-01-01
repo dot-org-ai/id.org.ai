@@ -36,6 +36,7 @@ import {
   getStubForIdentity,
   getSigningKeyManager,
   identityStubMiddleware,
+  verifySessionJwt,
 } from './middleware/tenant'
 import { oauthRoutes, getOAuthProvider, createOAuthProvider } from './routes/oauth'
 import { grantRoutes } from './routes/grants'
@@ -43,14 +44,17 @@ import { SCOPES_SUPPORTED } from '../src/sdk/oauth/delegation'
 import { claimRoutes } from './routes/claim'
 import { LEGACY_AUTH_ORIGIN, LEGACY_JWKS_URL, LEGACY_WORKOS_BRIDGE_ISSUER } from '../src/sdk/auth'
 import type { VerifyTokenResult } from '../src/sdk/auth'
-import { authVerifyRoutes, verifyIdentityTokenWithEnv } from './routes/auth-verify'
+import { isIdOrgAiSessionToken } from '../src/sdk/auth/token-class'
+import { authVerifyRoutes, verifyIdentityTokenWithEnv, type VerifyIdentityOptions } from './routes/auth-verify'
 import { validateWorkOSApiKey } from '../src/sdk/workos/apikey'
 import { configureWorkOSBase, workosUrl } from '../src/sdk/workos/base'
 import { errorResponse, ErrorCode, errorMessage } from '../src/sdk/errors'
 import { getCachedUser, cacheUser, invalidateCachedToken, isNegativelyCached, cacheNegativeResult } from './utils/cache'
+import { checkSessionState, claimsPrivilege, rereadPrivilege, verifySessionCookie, SESSION_CACHE_TTL_SECONDS } from './utils/session'
 import { auditRoutes } from './routes/audit'
 import { authRoutes } from './routes/auth'
 import { magicLinkRoutes, startMagicLink, type MagicLinkResult } from './routes/magic-link'
+import { loginEmailRoutes } from './routes/login-email'
 import { apiKeyRoutes } from './routes/api-keys'
 import { mcpRoutes } from './routes/mcp'
 import { workosRoutes } from './routes/workos'
@@ -80,6 +84,13 @@ function getJwksVerifier(jwksUri: string): jose.JWTVerifyGetKey {
   jwksCache.set(jwksUri, { verifier, expiry: now + 3600 * 1000 })
   return verifier
 }
+
+/**
+ * What verifyOwnJWT makes of a token: a live sign-in session, a validly signed
+ * session that was logged out or frozen, or a token that is not an id.org.ai
+ * session at all (the caller then tries the other verifiers).
+ */
+type OwnJwtVerdict = { kind: 'session'; user: AuthUser; privileged: boolean } | { kind: 'revoked' } | { kind: 'not-ours' }
 
 // ── AuthService (RPC via Service Binding) ────────────────────────────────
 // Implements the full AuthRPC interface from oauth.do/rpc.
@@ -177,10 +188,16 @@ export class AuthService extends WorkerEntrypoint<Env> {
 
     // JWT — try our own JWKS first (login flow JWTs), then WorkOS JWKS
     // WorkOS JWKS also covers oauth.do-issued JWTs (signed with WorkOS keys)
-    const ownUser = await this.verifyOwnJWT(token)
-    if (ownUser) {
-      await cacheUser(token, ownUser)
-      return { valid: true, user: ownUser }
+    const own = await this.verifyOwnJWT(token)
+    if (own.kind === 'revoked') {
+      // Ours, validly signed, but its session was logged out or frozen (H4).
+      return { valid: false, error: 'Session revoked' }
+    }
+    if (own.kind === 'session') {
+      // Briefly, so a logout or freeze elsewhere lands within seconds; never
+      // when it claims privilege, which is re-read from WorkOS every time.
+      if (!own.privileged) await cacheUser(token, own.user, SESSION_CACHE_TTL_SECONDS)
+      return { valid: true, user: own.user }
     }
 
     const workosUser = await this.verifyWorkOSJWT(token)
@@ -268,9 +285,10 @@ export class AuthService extends WorkerEntrypoint<Env> {
 
   // ── isPlatformAdmin ─────────────────────────────────────────────────
   // Check if token belongs to a platform-level superadmin.
-  // This is distinct from tenant admin — reads the platformRole claim,
-  // not roles[]. Members of PLATFORM_ORG_ID get platformRole: 'superadmin'
-  // injected into their JWT.
+  // This is distinct from tenant admin — reads platformRole, not roles[].
+  // A session signed in to PLATFORM_ORG_ID carries platformRole: 'superadmin',
+  // but verifyOwnJWT keeps it only while the person is still an active member
+  // of PLATFORM_ORG_ID in WorkOS (re-read on every check, never cached).
 
   async isPlatformAdmin(token: string): Promise<boolean> {
     const user = await this.getUser(token)
@@ -309,8 +327,8 @@ export class AuthService extends WorkerEntrypoint<Env> {
   // An RPC method is reachable only through a service binding to this
   // entrypoint, never from the public internet, so the binding is the
   // credential (POST /api/magic-link, the public door, takes only listed
-  // confidential clients). `clientId` (optional) lends a registered client's
-  // redirect origins to `continue`; `origin` (optional) is the calling
+  // confidential clients). `clientId` (optional) lets `continue` be one of
+  // that registered client's redirect_uris, by exact match; `origin` (optional) is the calling
   // worker's own origin, on which `continue` may also land. The magic-link
   // path's per-address send budget (`code-send:ml:<email>`, shared with HTTP)
   // and the hourly caps apply as on HTTP.
@@ -356,32 +374,39 @@ export class AuthService extends WorkerEntrypoint<Env> {
   //   1. Own JWKS: JWTs issued by /callback (login flow) — signed by us
   //   2. WorkOS JWKS: JWTs issued by WorkOS AuthKit (SSO, social) OR oauth.do (auth.apis.do)
 
-  private async verifyOwnJWT(token: string): Promise<AuthUser | null> {
+  private async verifyOwnJWT(token: string): Promise<OwnJwtVerdict> {
     // Verify JWTs signed by us using keys from DO storage directly.
     // No HTTP round-trip — avoids circular self-fetch to our own JWKS endpoint.
+    let payload: jose.JWTPayload
     try {
-      const manager = getSigningKeyManager(this.env)
-      const jwksData = await manager.getJWKS()
-      const localJWKS = jose.createLocalJWKSet(jwksData as jose.JSONWebKeySet)
-      const { payload } = await jose.jwtVerify(token, localJWKS, {
-        issuer: 'https://id.org.ai',
-      })
+      // Only the sign-in session JWT is a Person credential: an id_token
+      // issued to any OAuth client, or an access token, is refused here (H2).
+      payload = await verifySessionJwt(token, this.env)
+    } catch {
+      return { kind: 'not-ours' }
+    }
 
-      const org = payload.org as { id?: string; name?: string; domains?: string[] } | undefined
-      return {
+    // A browser session must still have a live record (logout, freeze: H4).
+    if (!(await checkSessionState(this.env, payload, token))) return { kind: 'revoked' }
+
+    // platformRole and admin/owner roles come from WorkOS now, not the token.
+    const privilege = await rereadPrivilege(this.env, payload)
+    const org = payload.org as { id?: string; name?: string; domains?: string[] } | undefined
+    return {
+      kind: 'session',
+      privileged: claimsPrivilege(payload),
+      user: {
         id: payload.sub || '',
         email: payload.email as string | undefined,
         name: payload.name as string | undefined,
         image: payload.image as string | undefined,
         organizationId: org?.id || (payload.org_id as string | undefined),
         org: org?.id || (payload.org_id as string | undefined),
-        roles: payload.roles as string[] | undefined,
-        permissions: payload.permissions as string[] | undefined,
-        platformRole: payload.platformRole === 'superadmin' ? 'superadmin' : undefined,
+        roles: privilege.roles,
+        permissions: privilege.permissions,
+        platformRole: privilege.platformRole,
         metadata: payload.metadata as Record<string, unknown> | undefined,
-      }
-    } catch {
-      return null
+      },
     }
   }
 
@@ -452,13 +477,18 @@ export class AuthService extends WorkerEntrypoint<Env> {
 
   private async verifyOAuthDoJWT(token: string): Promise<AuthUser | null> {
     // Verifies JWTs signed by the legacy oauth.do compatibility surface.
+    // oauth.do serves the same published key set as id.org.ai, so the issuer
+    // alone does not tell a Person's session from an id_token issued (under
+    // the old X-Issuer override) to some OAuth client: as in verifyOwnJWT,
+    // only the session class (no `aud`, no `crit`, `typ` JWT) is the Person.
     const jwksUri = LEGACY_JWKS_URL
 
     try {
       const jwks = getJwksVerifier(jwksUri)
-      const { payload } = await jose.jwtVerify(token, jwks, {
+      const { payload, protectedHeader } = await jose.jwtVerify(token, jwks, {
         issuer: LEGACY_AUTH_ORIGIN,
       })
+      if (!isIdOrgAiSessionToken(protectedHeader, payload)) return null
 
       return {
         id: payload.sub || '',
@@ -504,9 +534,15 @@ export class AuthIdentity extends WorkerEntrypoint<Env> {
    * Verify an id.org.ai-issued JWT and return the projected identity.
    * Never throws — a malformed/expired/tampered/wrong-issuer token yields
    * `{ valid: false, error }`.
+   *
+   * Without options only the sign-in session JWT verifies. A relying party
+   * checking the id_token it received at its callback passes its own
+   * client_id as `audience`; an id_token issued to any other client is refused.
    */
-  async verifyToken(token: string): Promise<VerifyTokenResult> {
-    return verifyIdentityTokenWithEnv(token, this.env)
+  async verifyToken(token: string, options?: VerifyIdentityOptions): Promise<VerifyTokenResult> {
+    // Only `audience` is taken from the caller: nothing else it sends over RPC
+    // may reach the verifier's own options.
+    return verifyIdentityTokenWithEnv(token, this.env, undefined, { audience: options?.audience })
   }
 }
 
@@ -578,6 +614,9 @@ app.get('/auth-config.json', (c) => {
     apiHostname: 'https://id.org.ai',
     redirectUri: 'https://id.org.ai/dash/profile',
     basePath: '/dash',
+    // id.org.ai's own look for the dashboard (Geist, the auth UI's tokens, dark only). Remove this
+    // line to go back to the package's default look; nothing else changes.
+    theme: 'id',
     appName: c.env.APP_NAME || 'id.org.ai',
     tagline: c.env.APP_TAGLINE || 'Humans. Agents. Identity.',
     onUnauthenticated: 'redirect',
@@ -615,12 +654,7 @@ app.use('/dash/*', async (c, next) => {
     return c.redirect('/', 302)
   }
 
-  try {
-    const manager = getSigningKeyManager(c.env)
-    const jwks = await manager.getJWKS()
-    const localJwks = jose.createLocalJWKSet(jwks)
-    await jose.jwtVerify(jwt, localJwks, { issuer: 'https://id.org.ai' })
-  } catch {
+  if (!(await verifySessionCookie(c.req.raw, c.env))) {
     return c.redirect('/', 302)
   }
 
@@ -704,10 +738,9 @@ app.get('/me', async (c) => {
 
   // JWT — verify against our own JWKS (id.org.ai-signed)
   try {
-    const manager = getSigningKeyManager(c.env)
-    const jwksData = await manager.getJWKS()
-    const localJWKS = jose.createLocalJWKSet(jwksData as jose.JSONWebKeySet)
-    const { payload } = await jose.jwtVerify(token, localJWKS, { issuer: 'https://id.org.ai' })
+    // Only the sign-in session JWT (H2), and only while its session is live (H4).
+    const payload = await verifySessionJwt(token, c.env)
+    if (!(await checkSessionState(c.env, payload, token))) return c.json({ error: 'Unauthorized' }, 401)
     const org = payload.org as { id?: string } | undefined
     return c.json({
       id: payload.sub || '',
@@ -751,8 +784,9 @@ app.get('/me', async (c) => {
 
 app.get('/.well-known/openid-configuration', (c) => {
   const provider = getOAuthProvider(c)
-  const xIssuer = c.req.header('X-Issuer')
-  const issuer = xIssuer ? xIssuer.replace(/\/$/, '') : provider.issuer
+  // Pinned: no request header names the issuer (it would be echoed into
+  // publicly cached metadata and point clients at a foreign token endpoint).
+  const issuer = provider.issuer
   return c.json({
     issuer,
     authorization_endpoint: `${issuer}/oauth/authorize`,
@@ -782,8 +816,9 @@ app.get('/.well-known/openid-configuration', (c) => {
 
 app.get('/.well-known/oauth-authorization-server', (c) => {
   const provider = getOAuthProvider(c)
-  const xIssuer = c.req.header('X-Issuer')
-  const issuer = xIssuer ? xIssuer.replace(/\/$/, '') : provider.issuer
+  // Pinned: no request header names the issuer (it would be echoed into
+  // publicly cached metadata and point clients at a foreign token endpoint).
+  const issuer = provider.issuer
   return c.json(
     {
       issuer,
@@ -848,8 +883,9 @@ app.get('/.well-known/oauth-authorization-server', (c) => {
 // authorization server is this origin's issuer.
 function protectedResourceMetadata(c: any) {
   const provider = getOAuthProvider(c)
-  const xIssuer = c.req.header('X-Issuer')
-  const issuer = xIssuer ? xIssuer.replace(/\/$/, '') : provider.issuer
+  // Pinned: no request header names the issuer (it would be echoed into
+  // publicly cached metadata and point clients at a foreign token endpoint).
+  const issuer = provider.issuer
   const origin = requestOriginOf(c.req.url)
   return c.json({
     resource: mcpResourceUri(origin),
@@ -893,6 +929,7 @@ app.route('', authRoutes)
 // Mounted before the /api/* authenticateRequest middleware: the caller
 // authenticates as an OAuth client (client_secret) or a service binding.
 app.route('', magicLinkRoutes)
+app.route('', loginEmailRoutes)
 app.route('', oauthRoutes)
 app.route('', claimRoutes)
 
@@ -966,16 +1003,9 @@ app.get('/', async (c) => {
   const cookie = c.req.header('cookie')
   if (cookie) {
     const jwt = parseCookieValue(cookie, 'auth')
-    if (jwt) {
-      try {
-        const manager = getSigningKeyManager(c.env)
-        const jwks = await manager.getJWKS()
-        const localJwks = jose.createLocalJWKSet(jwks)
-        await jose.jwtVerify(jwt, localJwks, { issuer: 'https://id.org.ai' })
-        return c.redirect('/dash/profile', 302)
-      } catch {
-        // Invalid cookie — fall through to landing page
-      }
+    // A live session (not just a validly signed one) goes to the dashboard.
+    if (jwt && (await verifySessionCookie(c.req.raw, c.env))) {
+      return c.redirect('/dash/profile', 302)
     }
   }
   // Not authenticated — serve landing page

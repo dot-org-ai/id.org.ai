@@ -211,7 +211,6 @@ describe('1g branded sign in', () => {
 // ── 1b ─────────────────────────────────────────────────────────────────────
 
 const code: EmailCodeProps = {
-  app,
   email: 'bryant@driv.ly',
   expiresInMinutes: 10,
   action: '/login/code/flw_1',
@@ -236,6 +235,11 @@ describe('1b email code', () => {
     expect(boxes.map((b) => b.getAttribute('value') ?? '')).toEqual(['4', '8', '2', '9', '', ''])
     expect(boxes.every((b) => b.getAttribute('inputmode') === 'numeric')).toBe(true)
     expect(doc.querySelector('[role="status"]')).not.toBeNull()
+  })
+
+  it('leaves out "open the link in the email" when the email carries only the code', async () => {
+    expect(text((await dom(<EmailCode {...code} />)).body)).toContain('Or open the link in the email on this device.')
+    expect(text((await dom(<EmailCode {...code} linkInEmail={false} />)).body)).not.toContain('open the link')
   })
 
   it('Verify is the code form’s default button; Resend belongs to its own form posting to /resend', async () => {

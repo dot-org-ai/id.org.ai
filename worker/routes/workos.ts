@@ -6,7 +6,8 @@ import { Hono } from 'hono'
 import type { Env, Variables } from '../types'
 import type { IdentityStub } from '../../src/server/do/Identity'
 import { errorResponse, ErrorCode, errorMessage } from '../../src/sdk/errors'
-import { extractWorkOSUserFromJWT } from '../middleware/tenant'
+import { extractWorkOSUserFromJWT, getStubForIdentity } from '../middleware/tenant'
+import { sessionIdentityId } from '../utils/session'
 import {
   createWorkOSOrganization,
   createWorkOSMembership,
@@ -592,6 +593,30 @@ app.get('/admin-portal', async (c) => {
     const result = await getAdminPortalUrl(orgId, c.env.WORKOS_API_KEY)
     return c.json(result)
   } catch (err: unknown) {
+    return errorResponse(c, 500, ErrorCode.ServerError, errorMessage(err))
+  }
+})
+
+// ── Browser sessions ─────────────────────────────────────────────────────────
+
+// POST /api/users/:userId/sessions/revoke — End every browser session of one
+// person (GHSA-f9gp-qjm8-vj82): a platform caller for anyone, or the person
+// for themself ("sign out everywhere"). Each session record is revoked and the
+// not-before line moves to now, so a session JWT signed before this call is
+// refused wherever the record is checked, including one minted before sids
+// existed or re-signed by an org switch. The account is not frozen: the person
+// can sign in again. Never opened by LEGACY_OPEN_WORKOS_ROUTES.
+app.post('/api/users/:userId/sessions/revoke', async (c) => {
+  const userId = c.req.param('userId')
+  if (!/^user_[A-Za-z0-9]+$/.test(userId)) return errorResponse(c, 400, ErrorCode.InvalidRequest, 'userId must be a WorkOS user id')
+  const denied = await requireSelfOrPlatform(c, userId)
+  if (denied) return denied
+  const identityId = sessionIdentityId(userId)
+  try {
+    const { revoked } = await getStubForIdentity(c.env, identityId).revokeAllBrowserSessions(identityId)
+    console.log(JSON.stringify({ event: 'sessions.revoked_all', userId, revoked, by: c.get('auth')?.identityId ?? null }))
+    return c.json({ ok: true, userId, revoked })
+  } catch (err) {
     return errorResponse(c, 500, ErrorCode.ServerError, errorMessage(err))
   }
 })
