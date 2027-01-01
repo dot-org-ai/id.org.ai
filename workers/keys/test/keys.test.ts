@@ -217,7 +217,7 @@ describe('issueKey', () => {
     await operator.revoke({ identityId: r.id, keyId: first.keyId })
     await runInDurableObject(env.IDENTITIES.getByName(r.id), (_, state) => {
       const record = state.storage.kv.get<{ keys: object[] }>('identity')!
-      for (let i = record.keys.length; i < MAX_KEY_RECORDS; i++) record.keys.push({ id: `old${i}`, hash: '0'.repeat(64), startup: STARTUP, createdAt: 0, revoked: true })
+      for (let i = record.keys.length; i < MAX_KEY_RECORDS; i++) record.keys.push({ id: `old${i}`, hash: '0'.repeat(64), createdAt: 0, revoked: true })
       state.storage.kv.put('identity', record)
     })
     expect(await check(first.key)).toEqual(no('revoked'))
@@ -364,6 +364,15 @@ describe('applyPurchase', () => {
     expect(await check(r.key)).toMatchObject({ expiresAt: r.expiresAt })
     expect(await listDurableObjectIds(env.FIRST)).toHaveLength(0)
     expect(await purchases.applyPurchase(event)).toEqual({ ok: true, expiresAt: event.expiresAt })
+  })
+
+  it('still counts for an expired identity, until it is deleted', async () => {
+    const r = await register()
+    clock.forward(31 * DAY)
+    expect(await check(r.key)).toEqual(no('expired'))
+    expect(await purchases.applyPurchase(purchase(r.id))).toMatchObject({ ok: true })
+    expect(await check(r.key)).toMatchObject({ valid: true, id: r.id })
+    expect((await claim(r.claimToken)).status).toBe(200)
   })
 
   it('never shortens, in any order', async () => {

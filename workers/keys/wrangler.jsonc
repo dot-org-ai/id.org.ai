@@ -1,7 +1,7 @@
 {
   "$schema": "../../node_modules/wrangler/config-schema.json",
   // Test identity issuer: agents register, get a key for one startup, and a
-  // person claims them through GitHub. See README.md. Test only: there is no
+  // person claims them through GitHub. See README.md and OPERATING.md. Test only: there is no
   // production config, route or custom domain here.
   "name": "test-identity-keys",
   "account_id": "b6641681fe423910342b9ffa1364c76d",
@@ -9,7 +9,8 @@
   "compatibility_date": "2026-01-25",
 
   // GitHub Actions must reach POST /api/claim. Everything else is RPC over a
-  // service binding to the `IdentityKeys` entrypoint.
+  // service binding to one of three entrypoints: IdentityKeys (platform),
+  // IdentityPurchases (payments) and IdentityOperator (operator).
   "workers_dev": true,
   "preview_urls": false,
   "observability": { "enabled": true },
