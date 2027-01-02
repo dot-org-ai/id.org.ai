@@ -85,11 +85,11 @@ function mockMemberships(userId: string, rows: Array<{ org: string; role: string
 }
 
 /** Sign in through /login → WorkOS → /api/callback on id.org.ai; return the session cookie JWT. */
-async function signIn(orgId = 'org_01H4TENANT'): Promise<{ userId: string; jwt: string }> {
+async function signIn(orgId = 'org_01H4TENANT', asUser?: string): Promise<{ userId: string; jwt: string }> {
   const login = await SELF.fetch(`${BASE}/login?provider=GitHubOAuth`, { redirect: 'manual' })
   expect(login.status).toBe(302)
   const state = new URL(login.headers.get('location')!).searchParams.get('state')!
-  const userId = mockWorkOSAuthenticate(orgId)
+  const userId = mockWorkOSAuthenticate(orgId, asUser)
   const cb = await SELF.fetch(`${BASE}/api/callback?code=wos_code&state=${encodeURIComponent(state)}`, { redirect: 'manual' })
   expect(cb.status).toBe(302)
   return { userId, jwt: authCookie(cb) }
@@ -162,7 +162,23 @@ describe('logout revokes the session, not just the cookie', () => {
     })
   }
 
-  it('logging out one session leaves the other sessions of that person signed in', async () => {
+  it('logging out one of two current sessions for the same person leaves the other signed in', async () => {
+    const orgId = 'org_01H4TENANT'
+    const first = await signIn(orgId)
+    const second = await signIn(orgId, first.userId)
+    for (const { jwt } of [first, second]) {
+      expect(decodeJwt(jwt)).toMatchObject({ sub: first.userId, sid: expect.any(String) })
+      expect(await sessionStatus(jwt)).toBe(200)
+    }
+    expect(decodeJwt(first.jwt).sid).not.toBe(decodeJwt(second.jwt).sid)
+
+    const out = await SELF.fetch(`${BASE}/api/logout`, { method: 'POST', headers: { cookie: `auth=${first.jwt}` } })
+    expect(out.status).toBe(200)
+    expect(await sessionStatus(first.jwt)).toBe(401)
+    expect(await sessionStatus(second.jwt)).toBe(200)
+  })
+
+  it('logging out a current session leaves the same person’s legacy session signed in', async () => {
     const first = await signIn()
     // A second device: same person, on a session from before sids (it has none).
     const second = await legacySession({ sub: first.userId })
