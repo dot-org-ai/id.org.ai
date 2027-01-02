@@ -6,16 +6,18 @@ Let people and agents prove who they are and whom they represent across applicat
 **Done when:** An online check accepts a valid delegation, then rejects its next use after revocation while unrelated grants still work.\
 **Not here:** Agent personalities, team assignments and the application’s decision to permit a business action.
 
+**Focus:** Verify the issuer, client, audience, resource and current grant for one request. Report the offline token lifetime separately.
+
+**Counterexample:** Withdraw one grant. A successful online retry, a successful refresh or loss of a second application’s independent grant fails the check.
+
 Start with the [roadmap](ROADMAP.md) and [repository rules](AGENTS.md). Review who gains or loses access, affected clients and rollback before merging. Use test identities. Keep credentials and security-sensitive findings out of public issues. Deployment requires separate authorization.
 
 ## You are the orchestrator
 
-You plan, delegate and integrate. Subagents do the work.
+Check open work and choose one local outcome. Give a fresh contributor only the relevant inputs, allowed files, budget, expected result and one case that must fail.
 
-1. **Understand.** Read the vision, the roadmap, open issues and recent merges. Work out what stands between here and done, and what depends on what.
-2. **Plan a wave.** Choose the work that unblocks the most and can run at the same time without touching the same files.
-3. **Delegate.** Give each subagent one outcome, the context it needs and a way to prove it worked. Run them in parallel, with a workflow if your tool has them.
-4. **Integrate.** Have a fresh subagent try to break each result. Fix it, merge it, and check that everything works together.
-5. **Learn.** Update the roadmap and issues with what changed. Plan the next wave from there, not from the old plan.
+Choose one mode. **Plan** defines the check. **Architecture** compares designs. **Simplify** proposes a removal with evidence of safety. Only **Implement** may edit assigned files. **Review** challenges the change. **Verify** tests the outcome.
 
-Repeat until done. If something needs Nathan, open an issue with one question and your recommendation, then keep the rest moving.
+Use a separate reviewer for the exact revision. Keep the original acceptance check independent of the author. Follow local tracking and delivery rules. Release approval stays separate.
+
+Return the revision, evidence and first blocker. Route outside work to its owner with the smallest permitted example and expected versus actual behavior. Stop repeating an unchanged failure. Escalate decisions beyond your authority with a recommendation.
